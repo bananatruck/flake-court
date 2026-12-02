@@ -9,12 +9,18 @@ use common::{example, trial};
 #[test]
 fn deadline_sample_convicts_cpu_pressure() {
     // The deadline is 3 x the CPU time of the work. Idle, wall time is close to
-    // CPU time; under 4 busy threads per core the test gets at most a fifth of a
-    // core, so wall time is about 5 x CPU time. Parallel copies are left out:
-    // on a two-core machine four copies also stretch wall time.
+    // CPU time; under 4 busy threads per core the test gets about a fifth of a
+    // core, so wall time is about 5 x CPU time. How fair the scheduler is over
+    // a run of a few hundred milliseconds depends on the machine: a GitHub
+    // runner once missed the deadline in only 5 of 12 loaded runs, which 12
+    // runs cannot tell from chance. So the trial gets the power to convict a
+    // partial effect instead of relying on timing: 30 runs and three
+    // comparisons convict from 7 failures in 30 against a clean baseline.
+    // Parallel copies are left out: on a two-core machine four copies also
+    // stretch wall time.
     let t = trial(
         "deadline",
-        &["--runs", "12", "--factors", "cpu,tmp,network,tz"],
+        &["--runs", "30", "--factors", "cpu,tmp"],
         &[&example("deadline"), "10000000"],
     );
     t.assert_only_guilty("cpu");

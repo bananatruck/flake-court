@@ -54,7 +54,7 @@ pub fn judge_trial(
                     name: f.name().into(),
                     change: f.change().into(),
                     verdict: if result.stopped_early {
-                        Verdict::CannotTell { runs_needed: None }
+                        Verdict::NotJudged
                     } else {
                         verdict::judge(c, threshold)
                     },
@@ -86,7 +86,7 @@ pub fn judge_trial(
             name: "all at once".into(),
             change: "every factor tried above, together".into(),
             verdict: if result.stopped_early {
-                Verdict::CannotTell { runs_needed: None }
+                Verdict::NotJudged
             } else {
                 verdict::judge(c, threshold)
             },
@@ -119,8 +119,10 @@ fn pct(x: f64) -> String {
 }
 
 /// For a guilty factor: which values failed, so the report shows the cause and
-/// not only the count.
-fn evidence(f: Option<Factor>, arm: &ArmResult) -> Vec<String> {
+/// not only the count. For a factor that makes the test pass (`passes_against`
+/// is the baseline arm), the values that passed and the baseline's own failure,
+/// which is the failure to explain.
+fn evidence(f: Option<Factor>, arm: &ArmResult, passes_against: Option<&ArmResult>) -> Vec<String> {
     let mut out = Vec::new();
     let tally = |key: &dyn Fn(&crate::trial::RunRecord) -> String| {
         let mut keys: Vec<(String, u64, u64)> = Vec::new();
@@ -142,10 +144,11 @@ fn evidence(f: Option<Factor>, arm: &ArmResult) -> Vec<String> {
     };
     match f {
         Some(Factor::Seed) => {
+            let wanted = passes_against.is_some();
             let failing: Vec<String> = arm
                 .runs
                 .iter()
-                .filter(|r| !r.exit.passed())
+                .filter(|r| r.exit.passed() == wanted)
                 .map(|r| r.settings.seed.to_string())
                 .collect();
             let shown: Vec<&str> = failing.iter().take(6).map(String::as_str).collect();
@@ -154,7 +157,8 @@ fn evidence(f: Option<Factor>, arm: &ArmResult) -> Vec<String> {
             } else {
                 String::new()
             };
-            out.push(format!("failing seeds: {}{more}", shown.join(", ")));
+            let which = if wanted { "passing" } else { "failing" };
+            out.push(format!("{which} seeds: {}{more}", shown.join(", ")));
         }
         Some(Factor::Tz) => out.push(format!("by TZ: {}", tally(&|r| r.settings.tz.clone()))),
         Some(Factor::Locale) => out.push(format!(
@@ -165,7 +169,7 @@ fn evidence(f: Option<Factor>, arm: &ArmResult) -> Vec<String> {
             "by fake start time: {}",
             tally(&|r| r.settings.faketime.clone().unwrap_or_default())
         )),
-        Some(Factor::Tmp) => {
+        Some(Factor::Tmp) if passes_against.is_none() => {
             let first_fail = arm.runs.iter().position(|r| !r.exit.passed());
             if let Some(i) = first_fail {
                 out.push(format!(
@@ -176,9 +180,13 @@ fn evidence(f: Option<Factor>, arm: &ArmResult) -> Vec<String> {
         }
         _ => {}
     }
-    if let Some(r) = arm.runs.iter().find(|r| !r.exit.passed()) {
+    let (quoted, which) = match passes_against {
+        Some(base) => (base, "first failing baseline run"),
+        None => (arm, "first failing run"),
+    };
+    if let Some(r) = quoted.runs.iter().find(|r| !r.exit.passed()) {
         out.push(format!(
-            "first failing run: run {}, {}, output ends:",
+            "{which}: run {}, {}, output ends:",
             r.index + 1,
             r.exit.describe()
         ));
@@ -187,10 +195,24 @@ fn evidence(f: Option<Factor>, arm: &ArmResult) -> Vec<String> {
             out.push("  | (no output)".into());
         }
         for line in t.lines() {
-            out.push(format!("  | {}", truncate(line, 110)));
+            out.push(format!("  | {}", printable(&truncate(line, 110))));
         }
     }
     out
+}
+
+/// Quoted test output with control characters (other than tab) shown as `\xNN`,
+/// so a test cannot recolour, clear or retitle the terminal through the report.
+fn printable(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch != '\t' && ch.is_control() {
+            let _ = write!(o, "\\x{:02x}", ch as u32);
+        } else {
+            o.push(ch);
+        }
+    }
+    o
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -211,13 +233,7 @@ pub fn render_text(cfg: &Config, j: &Judgement, result: &TrialResult) -> String 
         "{} runs per arm, arms interleaved run by run; trial seed {} (repeat with --trial-seed {})",
         cfg.runs, cfg.trial_seed, cfg.trial_seed
     );
-    let _ = writeln!(
-        o,
-        "Significance: {} / {} comparisons = {:.4} (Bonferroni), two-sided Fisher exact test",
-        cfg_alpha(j),
-        j.comparisons,
-        j.threshold
-    );
+    let _ = writeln!(o, "{}", significance_line(j));
     let _ = writeln!(o);
     if let Some(r) = &j.repetition {
         if j.stopped_early {
@@ -226,7 +242,7 @@ pub fn render_text(cfg: &Config, j: &Judgement, result: &TrialResult) -> String 
                 "STOPPED: the first {} runs of every arm failed. Nothing tried makes the test pass, so it looks broken rather than flaky.",
                 r.runs
             );
-            for line in evidence(None, &result.arms[0]) {
+            for line in evidence(None, &result.arms[0], None) {
                 let _ = writeln!(o, "  {line}");
             }
         } else if r.failed == 0 {
@@ -305,7 +321,8 @@ pub fn render_text(cfg: &Config, j: &Judgement, result: &TrialResult) -> String 
         for row in &guilty {
             let _ = writeln!(o, "{} - {}: {}", row.name, row.verdict.label(), row.change);
             if let Some(i) = row.arm {
-                for line in evidence(Factor::parse(&row.name), &result.arms[i]) {
+                let base = (row.verdict == Verdict::FailsLess).then(|| &result.arms[0]);
+                for line in evidence(Factor::parse(&row.name), &result.arms[i], base) {
                     let _ = writeln!(o, "  {line}");
                 }
             }
@@ -343,8 +360,17 @@ pub fn render_text(cfg: &Config, j: &Judgement, result: &TrialResult) -> String 
         .iter()
         .any(|r| r.name == "all at once" && !r.verdict.is_significant());
     if single_guilty && combined_quiet {
+        let convicted = j
+            .rows
+            .iter()
+            .any(|r| r.name != "all at once" && r.verdict == Verdict::Guilty);
+        let which = if convicted {
+            "the guilty factor"
+        } else {
+            "the factor that makes the test pass"
+        };
         notes.push((
-            "the guilty factor did not show with every factor at once. Factors can cancel each other: for example, in its own network namespace each copy gets its own ports.".into(),
+            format!("{which} did not show with every factor at once. Factors can cancel each other: for example, in its own network namespace each copy gets its own ports."),
             vec!["all at once"],
         ));
     }
@@ -360,20 +386,57 @@ pub fn render_text(cfg: &Config, j: &Judgement, result: &TrialResult) -> String 
     o
 }
 
-fn cfg_alpha(j: &Judgement) -> String {
-    format!("{}", j.alpha)
+/// The threshold and how it was reached. With one comparison there is nothing
+/// to correct for, so no Bonferroni division is claimed.
+fn significance_line(j: &Judgement) -> String {
+    if j.comparisons == 1 {
+        format!(
+            "Significance: {} (one comparison, so no correction), two-sided Fisher exact test",
+            j.alpha
+        )
+    } else {
+        format!(
+            "Significance: {} / {} comparisons = {:.4} (Bonferroni), two-sided Fisher exact test",
+            j.alpha, j.comparisons, j.threshold
+        )
+    }
 }
 
 pub fn summary(j: &Judgement) -> String {
     if j.stopped_early {
         return "VERDICT: no trial. Fix the test so that it can pass, then try again.".into();
     }
-    let single: Vec<&str> = j
+    let tried = j
         .rows
         .iter()
-        .filter(|r| r.name != "all at once" && r.verdict == Verdict::Guilty)
-        .map(|r| r.name.as_str())
-        .collect();
+        .any(|r| !matches!(r.verdict, Verdict::NotTried(_)));
+    if !tried {
+        return "VERDICT: no factor was tried, so nothing was compared with the baseline; see NOT TRIED above for why.".into();
+    }
+    let single_with = |v: Verdict| -> Vec<&str> {
+        j.rows
+            .iter()
+            .filter(|r| r.name != "all at once" && r.verdict == v)
+            .map(|r| r.name.as_str())
+            .collect()
+    };
+    let single = single_with(Verdict::Guilty);
+    // A factor that makes the test pass is a finding too (SPEC.md): the
+    // baseline's own setting of that factor is what makes the test fail.
+    let passes_with = single_with(Verdict::FailsLess);
+    if !passes_with.is_empty() {
+        let names = passes_with.join(", ");
+        return if single.is_empty() {
+            format!(
+                "VERDICT: fails less with: {names}. The baseline's setting of that factor is what makes the test fail."
+            )
+        } else {
+            format!(
+                "VERDICT: guilty: {}. The test also fails less with: {names}.",
+                single.join(", ")
+            )
+        };
+    }
     let combined_guilty = j
         .rows
         .iter()
@@ -543,6 +606,132 @@ mod tests {
         assert_eq!(fmt_p(0.00001), "<0.0001");
         assert_eq!(fmt_p(1.0), "1");
         assert_eq!(fmt_p(0.01234), "0.0123");
+    }
+
+    fn judgement(rows: &[(&str, Verdict)], base_failed: u64) -> Judgement {
+        Judgement {
+            alpha: 0.05,
+            comparisons: rows.len(),
+            threshold: 0.05 / rows.len() as f64,
+            repetition: verdict::repetition(base_failed, 30),
+            rows: rows
+                .iter()
+                .map(|(name, v)| Row {
+                    name: name.to_string(),
+                    change: String::new(),
+                    verdict: v.clone(),
+                    counts: None,
+                    arm: None,
+                })
+                .collect(),
+            stopped_early: false,
+        }
+    }
+
+    #[test]
+    fn a_factor_that_makes_the_test_pass_is_named_in_the_verdict() {
+        let quiet = Verdict::NotGuilty { floor: Some(9) };
+        let j = judgement(&[("tz", quiet.clone()), ("order", Verdict::FailsLess)], 30);
+        let s = summary(&j);
+        assert!(s.starts_with("VERDICT: fails less with: order."), "{s}");
+        assert!(!s.contains("no factor convicted"), "{s}");
+        let j = judgement(
+            &[
+                ("tz", Verdict::Guilty),
+                ("order", Verdict::FailsLess),
+                ("tmp", quiet),
+            ],
+            10,
+        );
+        assert_eq!(
+            summary(&j),
+            "VERDICT: guilty: tz. The test also fails less with: order."
+        );
+    }
+
+    #[test]
+    fn a_trial_with_no_factor_tried_does_not_claim_an_acquittal() {
+        let why = Verdict::NotTried("not available here".into());
+        let j = judgement(&[("clock", why.clone()), ("network", why)], 0);
+        let s = summary(&j);
+        assert!(s.starts_with("VERDICT: no factor was tried"), "{s}");
+    }
+
+    #[test]
+    fn quoted_output_cannot_drive_the_terminal() {
+        use crate::trial::{Arm, RunRecord, Settings};
+        let dir = std::env::temp_dir().join(format!("fc-report-ctl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("output.log");
+        std::fs::write(
+            &log,
+            "\x1b[31mred\x1b[0m\ttab \x07bell \u{9b}2J caf\u{e9}\n",
+        )
+        .unwrap();
+        let arm = ArmResult {
+            arm: Arm {
+                name: "tz".into(),
+                factors: vec![Factor::Tz],
+            },
+            runs: vec![RunRecord {
+                index: 0,
+                settings: Settings::default(),
+                exit: runner::Exit::Code(1),
+                millis: 1,
+                log,
+            }],
+        };
+        let lines = evidence(None, &arm, None);
+        let quoted = lines.last().unwrap();
+        assert_eq!(
+            quoted,
+            "  | \\x1b[31mred\\x1b[0m\ttab \\x07bell \\x9b2J caf\u{e9}"
+        );
+    }
+
+    #[test]
+    fn the_significance_line_claims_a_correction_only_when_there_is_one() {
+        let quiet = Verdict::NotGuilty { floor: None };
+        let one = judgement(&[("tz", quiet.clone())], 0);
+        assert_eq!(
+            significance_line(&one),
+            "Significance: 0.05 (one comparison, so no correction), two-sided Fisher exact test"
+        );
+        let two = judgement(&[("tz", quiet.clone()), ("tmp", quiet)], 0);
+        assert_eq!(
+            significance_line(&two),
+            "Significance: 0.05 / 2 comparisons = 0.0250 (Bonferroni), two-sided Fisher exact test"
+        );
+    }
+
+    #[test]
+    fn the_cancelling_note_does_not_call_a_passing_factor_guilty() {
+        let cfg = crate::trial::Config {
+            argv: vec!["t".into()],
+            runs: 30,
+            factors: vec![Factor::Seed, Factor::Tz],
+            timeout: std::time::Duration::from_secs(1),
+            trial_seed: 1,
+            baseline_seed: 1,
+            seed_env: None,
+            copies: 4,
+            stagger: std::time::Duration::from_millis(1),
+            hogs_per_core: 1,
+            work_dir: std::env::temp_dir(),
+            progress: false,
+        };
+        let result = TrialResult {
+            arms: vec![],
+            stopped_early: false,
+        };
+        let quiet = Verdict::NotGuilty { floor: None };
+        let j = judgement(&[("seed", Verdict::FailsLess), ("all at once", quiet)], 30);
+        let text = render_text(&cfg, &j, &result);
+        assert!(!text.contains("the guilty factor"), "{text}");
+        assert!(
+            text.contains("all at once: the factor that makes the test pass did not show"),
+            "{text}"
+        );
     }
 
     #[test]

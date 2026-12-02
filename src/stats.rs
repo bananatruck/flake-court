@@ -4,10 +4,32 @@
 //! normal approximations: the Fisher exact test for "does this factor change the
 //! failure rate", and Clopper-Pearson bounds for "how often does it fail".
 
-/// Natural log of n!, by direct summation. Counts in a trial are small (thousands
-/// at most), so the sum is exact to well within the tolerance the tests need.
+use std::cell::RefCell;
+
+thread_local! {
+    /// `LN_FACT[n]` is ln(n!), extended on demand. The verdict rules evaluate
+    /// thousands of tables per factor, so recomputing each sum from scratch made
+    /// judging large arms take minutes.
+    static LN_FACT: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Natural log of n!, as the running sum of ln(i). Counts in a trial are run
+/// counts (thousands at most), so the sum is accurate to well within the
+/// tolerance the tests need.
 pub fn ln_factorial(n: u64) -> f64 {
-    (2..=n).map(|i| (i as f64).ln()).sum()
+    let n = usize::try_from(n).expect("run count fits in memory");
+    LN_FACT.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.is_empty() {
+            t.push(0.0);
+        }
+        while t.len() <= n {
+            let i = t.len();
+            let next = t[i - 1] + (i as f64).ln();
+            t.push(next);
+        }
+        t[n]
+    })
 }
 
 fn ln_choose(n: u64, k: u64) -> f64 {
@@ -41,11 +63,12 @@ pub fn fisher_two_sided(a: u64, b: u64, c: u64, d: u64) -> f64 {
     // Relative tolerance so that tables equal in probability up to rounding count
     // as "at least as extreme", as in R.
     let cutoff = observed + 1e-7_f64.ln_1p();
-    let p: f64 = (lo..=hi)
-        .map(ln_p)
-        .filter(|&lp| lp <= cutoff)
-        .map(f64::exp)
-        .sum();
+    let extreme: Vec<f64> = (lo..=hi).map(ln_p).filter(|&lp| lp <= cutoff).collect();
+    // Every table counted: the probabilities of all tables sum to exactly 1.
+    if extreme.len() as u64 == hi - lo + 1 {
+        return 1.0;
+    }
+    let p: f64 = extreme.into_iter().map(f64::exp).sum();
     p.min(1.0)
 }
 
@@ -166,6 +189,9 @@ mod tests {
         assert_eq!(ln_factorial(1), 0.0);
         assert!(close(ln_factorial(5), 120f64.ln(), 1e-12));
         assert!(close(ln_factorial(10), 3_628_800f64.ln(), 1e-10));
+        // Out of order and large: ln(10000!) from Python's math.lgamma(10001).
+        assert!(close(ln_factorial(10_000), 82_108.927_836_814_34, 1e-7));
+        assert!(close(ln_factorial(5), 120f64.ln(), 1e-12));
     }
 
     #[test]
@@ -187,6 +213,53 @@ mod tests {
         assert!(close(fisher_two_sided(5, 5, 5, 5), 1.0, 1e-12));
         // All-zero failures: nothing to test.
         assert!(close(fisher_two_sided(0, 30, 0, 30), 1.0, 1e-12));
+    }
+
+    #[test]
+    fn fisher_matches_exact_fractions_on_edge_tables() {
+        // Each expected value is the exact two-sided p (sum of table
+        // probabilities no larger than the observed one, with R's 1e-7 relative
+        // tolerance), computed with Python's fractions and math.comb.
+        let cases: [((u64, u64, u64, u64), f64); 8] = [
+            // An empty baseline row: the margins fix the table, nothing to test.
+            ((0, 0, 3, 5), 1.0),
+            // No failures anywhere, and no passes anywhere.
+            ((0, 10, 0, 10), 1.0),
+            ((10, 0, 10, 0), 1.0),
+            // Equal rates.
+            ((7, 13, 7, 13), 1.0),
+            // The most lopsided table with these margins: 2 / C(10, 5).
+            ((0, 5, 5, 0), 0.007936507936507936),
+            ((1, 9, 9, 1), 0.001093333910671372),
+            ((2, 28, 11, 19), 0.010248938246969971),
+            // Large arms with rare failures.
+            ((3, 997, 20, 980), 0.0004552902785649925),
+        ];
+        for ((a, b, c, d), want) in cases {
+            let p = fisher_two_sided(a, b, c, d);
+            assert!(
+                close(p, want, want * 1e-9),
+                "({a}, {b}, {c}, {d}): {p} vs {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn fisher_does_not_overflow_where_factorials_would() {
+        // 400! is far beyond f64; the test works in logs. The two most lopsided
+        // tables are the only ones as extreme, so p = 2 / C(400, 200).
+        let p = fisher_two_sided(0, 200, 200, 0);
+        let want = 1.9426434495222363e-119;
+        assert!(p > 0.0 && close(p, want, want * 1e-9), "{p} vs {want}");
+    }
+
+    #[test]
+    fn fisher_is_exactly_one_when_every_table_counts() {
+        // 15 of 40 against 16 of 40: the observed table is the most likely, so
+        // every table is at least as extreme and p is exactly 1, not a sum that
+        // rounds to 0.99999999999997.
+        assert_eq!(fisher_two_sided(15, 25, 16, 24), 1.0);
+        assert_eq!(fisher_two_sided(7, 13, 7, 13), 1.0);
     }
 
     #[test]

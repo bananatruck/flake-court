@@ -31,7 +31,7 @@ OPTIONS:
   --trial-seed N      seed for the factor values, to repeat a trial exactly
   --baseline-seed N   the fixed seed of the baseline arm (default 1)
   --seed-env NAME     also pass the seed in this environment variable
-  --copies N          copies running at once for the parallel factor (default 4)
+  --copies N          copies running at once for the parallel factor (2 to 64, default 4)
   --faketime-lib PATH a libfaketime-compatible library for the clock factor
   --cache-dir PATH    where compiled locales are kept
   --json PATH         write every run and verdict as JSON
@@ -39,7 +39,17 @@ OPTIONS:
   --quiet             no progress line
 
 FACTORS: seed, order, tz, locale, clock, cpu, parallel, tmp, network
+
+EXIT STATUS:
+  0    the trial finished; the verdict is in the report, whatever it is
+  1    an error: the command could not be started, or a file could not be written
+  2    a usage error
+  130  interrupted (Ctrl-C, SIGTERM or SIGHUP); the running test was stopped
 ";
+
+/// Most copies the parallel factor will run at once. More is a typo, not a
+/// trial: every run of the arm would start that many processes.
+const MAX_COPIES: u32 = 64;
 
 #[derive(Debug)]
 struct Cli {
@@ -67,6 +77,17 @@ fn parse_factors(s: &str) -> Result<Vec<Factor>, String> {
         .filter(|x| !x.is_empty())
         .map(|x| Factor::parse(x.trim()).ok_or_else(|| format!("unknown factor {x:?}")))
         .collect()
+}
+
+/// A per-run time limit in seconds: finite, positive, and small enough to be a
+/// `Duration`.
+fn parse_timeout(s: &str) -> Result<Duration, String> {
+    let bad = || format!("--timeout must be a positive number of seconds, not {s:?}");
+    let secs: f64 = s.parse().map_err(|_| bad())?;
+    if secs.is_nan() || secs <= 0.0 {
+        return Err(bad());
+    }
+    Duration::try_from_secs_f64(secs).map_err(|_| bad())
 }
 
 fn parse_cli(args: &[String]) -> Result<Cli, String> {
@@ -111,7 +132,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             "--skip" => cli.skip = parse_factors(value(&mut it, a)?)?,
             "--no-combined" => cli.combined = false,
             "--alpha" => cli.alpha = num(value(&mut it, a)?, a)?,
-            "--timeout" => cli.timeout = Duration::from_secs_f64(num(value(&mut it, a)?, a)?),
+            "--timeout" => cli.timeout = parse_timeout(value(&mut it, a)?)?,
             "--trial-seed" => cli.trial_seed = Some(num(value(&mut it, a)?, a)?),
             "--baseline-seed" => cli.baseline_seed = num(value(&mut it, a)?, a)?,
             "--seed-env" => cli.seed_env = Some(value(&mut it, a)?.to_string()),
@@ -130,11 +151,20 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     if !(cli.alpha > 0.0 && cli.alpha < 1.0) {
         return Err("--alpha must be between 0 and 1".into());
     }
-    if cli.copies < 2 {
-        return Err("--copies must be at least 2".into());
+    if let Some(name) = &cli.seed_env {
+        if name.is_empty() || name.contains(['=', '\0']) {
+            return Err(format!(
+                "--seed-env needs an environment variable name without '=', not {name:?}"
+            ));
+        }
     }
-    if cli.timeout.is_zero() {
-        return Err("--timeout must be positive".into());
+    if let Some(only) = &cli.only {
+        if only.iter().all(|f| cli.skip.contains(f)) {
+            return Err("--factors and --skip leave no factor left to try".into());
+        }
+    }
+    if !(2..=MAX_COPIES).contains(&cli.copies) {
+        return Err(format!("--copies must be between 2 and {MAX_COPIES}"));
     }
     Ok(cli)
 }
@@ -274,10 +304,16 @@ fn main() -> ExitCode {
         eprintln!("flake-court: cannot create {}: {e}", work.display());
         return ExitCode::from(1);
     }
+    runner::catch_interrupts();
     let code = match cli.command.as_str() {
         "probe" => {
-            print_probe(&capabilities(&cli, &work));
-            ExitCode::SUCCESS
+            let caps = capabilities(&cli, &work);
+            if runner::interrupted() {
+                interrupted_exit(false)
+            } else {
+                print_probe(&caps);
+                ExitCode::SUCCESS
+            }
         }
         "trial" => run_trial(&cli, &work),
         other => {
@@ -293,12 +329,44 @@ fn main() -> ExitCode {
     code
 }
 
+/// Exit status after SIGINT, SIGTERM or SIGHUP, as a shell reports Ctrl-C.
+const EXIT_INTERRUPTED: u8 = 130;
+
+fn interrupted_exit(progress: bool) -> ExitCode {
+    if progress {
+        eprintln!();
+    }
+    eprintln!("flake-court: interrupted; the running test was stopped and no verdict is given");
+    ExitCode::from(EXIT_INTERRUPTED)
+}
+
 fn run_trial(cli: &Cli, work: &Path) -> ExitCode {
     if cli.argv.is_empty() {
         eprintln!("flake-court: give the test command after --\n\n{USAGE}");
         return ExitCode::from(2);
     }
+    // Open the JSON file before any run, so a mistyped path costs nothing.
+    let mut json_file = match &cli.json {
+        Some(path) => match std::fs::File::create(path) {
+            Ok(f) => Some((path, f)),
+            Err(e) => {
+                eprintln!("flake-court: cannot write {}: {e}", path.display());
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+    // A trial that ends without a verdict leaves no empty evidence file behind.
+    let discard_json = |f: &mut Option<(&PathBuf, std::fs::File)>| {
+        if let Some((path, _)) = f.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    };
     let caps = capabilities(cli, work);
+    if runner::interrupted() {
+        discard_json(&mut json_file);
+        return interrupted_exit(false);
+    }
     let chosen = chosen_factors(cli, &caps);
     let trial_seed = cli.trial_seed.unwrap_or_else(|| {
         let mut s = SystemTime::now()
@@ -322,12 +390,23 @@ fn run_trial(cli: &Cli, work: &Path) -> ExitCode {
         progress,
     };
     let arms = trial::plan_arms(&chosen, cli.combined);
-    let result = trial::run_trial(&cfg, &caps, &arms);
+    let result = match trial::run_trial(&cfg, &caps, &arms) {
+        Ok(r) => r,
+        Err(trial::Aborted::CannotStart(e)) => {
+            discard_json(&mut json_file);
+            eprintln!("flake-court: {e}");
+            return ExitCode::from(1);
+        }
+        Err(trial::Aborted::Interrupted) => {
+            discard_json(&mut json_file);
+            return interrupted_exit(cfg.progress);
+        }
+    };
     let judgement = report::judge_trial(&cfg, &caps, &result, cli.alpha);
     print!("{}", report::render_text(&cfg, &judgement, &result));
-    if let Some(path) = &cli.json {
+    if let Some((path, mut file)) = json_file {
         let json = report::render_json(&cfg, &judgement, &result);
-        if let Err(e) = std::fs::write(path, json) {
+        if let Err(e) = std::io::Write::write_all(&mut file, json.as_bytes()) {
             eprintln!("flake-court: cannot write {}: {e}", path.display());
             return ExitCode::from(1);
         }
@@ -394,5 +473,43 @@ mod tests {
         assert!(parse_cli(&args(&["trial", "--factors", "weather"])).is_err());
         assert!(parse_cli(&args(&["trial", "--copies", "1"])).is_err());
         assert!(parse_cli(&args(&["trial", "--frobnicate"])).is_err());
+    }
+
+    #[test]
+    fn copies_are_bounded() {
+        assert!(parse_cli(&args(&["trial", "--copies", "64"])).is_ok());
+        let e = parse_cli(&args(&["trial", "--copies", "4000"])).unwrap_err();
+        assert_eq!(e, "--copies must be between 2 and 64");
+    }
+
+    #[test]
+    fn a_seed_variable_must_be_a_usable_name() {
+        // An empty name or one with '=' would make the seed factor look
+        // available while the seed reaches no variable the test can read.
+        for bad in ["", "A=B", "A\0B"] {
+            let e = parse_cli(&args(&["trial", "--seed-env", bad])).unwrap_err();
+            assert!(e.contains("--seed-env"), "{bad:?}: {e}");
+        }
+        assert!(parse_cli(&args(&["trial", "--seed-env", "PYTHONHASHSEED"])).is_ok());
+    }
+
+    #[test]
+    fn skipping_every_chosen_factor_is_refused() {
+        let e = parse_cli(&args(&["trial", "--factors", "tz", "--skip", "tz"])).unwrap_err();
+        assert!(e.contains("no factor left to try"), "{e}");
+        assert!(parse_cli(&args(&["trial", "--factors", "tz,seed", "--skip", "tz"])).is_ok());
+    }
+
+    #[test]
+    fn bad_timeouts_are_refused_not_a_panic() {
+        for bad in ["0", "-1", "nan", "inf", "1e30", "soon"] {
+            let e = parse_cli(&args(&["trial", "--timeout", bad])).unwrap_err();
+            assert!(
+                e.contains("--timeout must be a positive number"),
+                "{bad}: {e}"
+            );
+        }
+        let cli = parse_cli(&args(&["trial", "--timeout", "0.25"])).unwrap();
+        assert_eq!(cli.timeout, Duration::from_millis(250));
     }
 }

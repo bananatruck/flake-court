@@ -115,8 +115,24 @@ fn month_end_sample_convicts_the_clock_with_a_fake_clock_library() {
         .arg(root().join("tests/fixtures/fake_clock.c"))
         .arg("-ldl")
         .status();
-    if !matches!(built, Ok(s) if s.success()) {
-        eprintln!("no C compiler; skipping the clock factor test");
+    match built {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("no C compiler; skipping the clock factor test");
+            return;
+        }
+        // A compiler that rejects the fixture is a broken test, not a skip.
+        Err(e) => panic!("could not run cc: {e}"),
+        Ok(s) => assert!(
+            s.success(),
+            "cc could not build the fake clock fixture: {s}"
+        ),
+    }
+    // The baseline runs on the real clock. On the last day of a month (UTC) the
+    // sample fails there too, and the clock factor cannot be told apart from
+    // the date itself, so there is nothing to check today.
+    let today = Command::new(example("month_end")).output().unwrap();
+    if !today.status.success() {
+        eprintln!("today is the last day of a month; skipping the clock factor test");
         return;
     }
     let lib = lib.display().to_string();
@@ -155,6 +171,10 @@ fn a_broken_test_stops_the_trial() {
         t.text
     );
     assert!(t.json.contains("\"stopped_early\": true"));
+    // More runs would not help a test that never passes: the rows say the
+    // trial stopped, not that there were too few runs.
+    assert_eq!(t.verdict("tz"), "NOT JUDGED", "{}", t.text);
+    assert!(!t.text.contains("NOT ENOUGH RUNS"), "{}", t.text);
     assert!(
         t.text.contains("first failing run: run 1, exit 1"),
         "{}",
@@ -163,14 +183,37 @@ fn a_broken_test_stops_the_trial() {
 }
 
 #[test]
-fn a_missing_program_is_reported_as_broken() {
-    let t = trial(
-        "missing",
-        &["--runs", "10", "--factors", "tz"],
-        &["/nonexistent/flake-court-sample"],
+fn a_command_that_cannot_start_is_an_error_not_evidence() {
+    // A run that never started says nothing about the test, so it must not be
+    // counted as a failure: the trial stops with an error and exit status 1.
+    let dir = scratch("missing");
+    let json = dir.join("report.json");
+    let out = Command::new(exe())
+        .args([
+            "trial",
+            "--quiet",
+            "--runs",
+            "10",
+            "--factors",
+            "tz",
+            "--json",
+        ])
+        .arg(&json)
+        .args(["--", "/nonexistent/flake-court-sample"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("could not start the test command (baseline arm, run 1)"),
+        "{err}"
     );
-    assert!(t.text.contains("STOPPED"), "{}", t.text);
-    assert!(t.text.contains("could not start"), "{}", t.text);
+    assert!(err.contains("No such file or directory"), "{err}");
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("VERDICT"),
+        "no verdict may be given"
+    );
+    assert!(!json.exists(), "no evidence file may be written");
 }
 
 #[test]
@@ -264,4 +307,214 @@ fn usage_errors_exit_2() {
     assert_eq!(out.status.code(), Some(2));
     let out = Command::new(exe()).args(["trial"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
+}
+
+/// True while `pid` is a live process (a zombie counts as gone).
+fn alive(pid: &str) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat
+            .rsplit(')')
+            .next()
+            .is_some_and(|rest| !rest.trim_start().starts_with('Z')),
+        Err(_) => false,
+    }
+}
+
+#[test]
+fn an_interrupt_stops_the_running_test_and_cleans_up() {
+    // Each run sits in its own process group, so Ctrl-C at the terminal reaches
+    // only flake-court; it must stop the test it started, remove its run
+    // directories and exit with 130.
+    let dir = scratch("interrupt");
+    let tmp = dir.join("tmp");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let pidfile = dir.join("test.pid");
+    let _ = std::fs::remove_file(&pidfile);
+    let script = format!("echo $$ > {}; exec sleep 30", pidfile.display());
+    let fc = Command::new(exe())
+        .args(["trial", "--quiet", "--runs", "5", "--factors", "tz", "--"])
+        .args(["sh", "-c", &script])
+        .env("TMPDIR", &tmp)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pid = String::new();
+    for _ in 0..1000 {
+        pid = std::fs::read_to_string(&pidfile).unwrap_or_default();
+        if pid.ends_with('\n') {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let pid = pid.trim().to_string();
+    assert!(!pid.is_empty(), "the test never started");
+    assert!(alive(&pid));
+    let sent = Command::new("kill")
+        .args(["-INT", &fc.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let out = fc.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(130), "{:?} {err}", out.status);
+    assert!(err.contains("interrupted"), "{err}");
+    assert!(
+        !alive(&pid),
+        "the test process {pid} outlived the interrupt"
+    );
+    let left: Vec<_> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "left behind in TMPDIR: {left:?}");
+}
+
+#[test]
+fn an_unwritable_json_path_is_refused_before_any_run() {
+    let dir = scratch("json-path");
+    let marker = dir.join("ran");
+    let _ = std::fs::remove_file(&marker);
+    let out = Command::new(exe())
+        .args(["trial", "--quiet", "--runs", "3", "--factors", "tz"])
+        .args(["--json", "/nonexistent/flake-court-dir/report.json", "--"])
+        .args(["sh", "-c", &format!("touch {}", marker.display())])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("cannot write /nonexistent/flake-court-dir/report.json"),
+        "{err}"
+    );
+    assert!(!marker.exists(), "the test ran before the path was checked");
+    assert!(
+        out.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn the_readme_documents_every_option_and_exit_status() {
+    // The option list in the README is the one --help prints, line for line.
+    let help = Command::new(exe()).arg("--help").output().unwrap();
+    let help = String::from_utf8_lossy(&help.stdout).to_string();
+    let options = |text: &str, start: &str, end: &str| -> Vec<String> {
+        text.lines()
+            .skip_while(|l| !l.starts_with(start))
+            .skip(1)
+            .skip_while(|l| l.is_empty())
+            .take_while(|l| !l.starts_with(end) && !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let readme = std::fs::read_to_string(root().join("README.md")).unwrap();
+    let from_help = options(&help, "OPTIONS:", "FACTORS:");
+    let from_readme = options(&readme, "flake-court probe [OPTIONS]", "```");
+    assert!(from_help.len() > 10, "{help}");
+    assert_eq!(
+        from_readme, from_help,
+        "README usage block differs from --help"
+    );
+    for code in ["0", "1", "2", "130"] {
+        assert!(
+            help.lines()
+                .any(|l| l.trim_start().starts_with(&format!("{code} "))),
+            "--help does not explain exit status {code}"
+        );
+    }
+    assert!(readme.contains("Exit status: 0 when the trial finished"));
+}
+
+#[test]
+fn text_and_json_report_the_same_counts_and_verdicts() {
+    let t = trial(
+        "agree",
+        &["--runs", "6", "--factors", "seed,tz,tmp"],
+        &["python3", "samples/python/seed_dependent.py", "{seed}"],
+    );
+    let dir = scratch("agree-check");
+    let (json, text) = (dir.join("r.json"), dir.join("r.txt"));
+    std::fs::write(&json, &t.json).unwrap();
+    std::fs::write(&text, &t.text).unwrap();
+    // Every row of the table matches its JSON verdict, and the closing line is
+    // the JSON summary.
+    let check = r#"
+import json, re, sys
+r = json.load(open(sys.argv[1]))
+text = open(sys.argv[2]).read().splitlines()
+row = re.compile(r'^(.+?)\s+(\d+/\d+|-)\s+(\d+/\d+|-)\s+(\S+)\s+([A-Z][A-Z ]+[A-Z])')
+rows = {m[1]: m for m in map(row.match, text) if m}
+assert len(rows) == len(r['verdicts']) == 10, sorted(rows)
+for v in r['verdicts']:
+    m = rows[v['factor']]
+    if v['runs'] is None:
+        assert m[2] == '-' and m[3] == '-', (v, m.groups())
+    else:
+        assert m[2] == '%d/%d' % (v['baseline_failed'], v['baseline_runs']), (v, m.groups())
+        assert m[3] == '%d/%d' % (v['failed'], v['runs']), (v, m.groups())
+    assert m[5] == v['verdict'], (v, m.groups())
+arms = {a['name']: a for a in r['arms']}
+for v in r['verdicts']:
+    if v['runs'] is not None:
+        runs = arms[v['factor']]['runs']
+        assert v['failed'] == sum(not x['passed'] for x in runs), v
+        assert v['baseline_failed'] == sum(not x['passed'] for x in arms['baseline']['runs'])
+assert r['summary'] in text, r['summary']
+"#;
+    let ok = Command::new("python3")
+        .args(["-I", "-c", check])
+        .arg(&json)
+        .arg(&text)
+        .status()
+        .unwrap();
+    assert!(ok.success(), "{}\n{}", t.text, t.json);
+}
+
+#[test]
+fn output_to_a_pipe_has_no_progress_line_or_escape_codes() {
+    // Without --quiet, the progress line is for a terminal only: in a pipe
+    // stderr stays empty and stdout is plain text.
+    let out = Command::new(exe())
+        .args(["trial", "--runs", "3", "--factors", "tz", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.stdout.contains(&0x1b), "escape code in piped output");
+    assert!(
+        !out.stdout.contains(&b'\r'),
+        "carriage return in piped output"
+    );
+}
+
+#[test]
+fn evidence_for_a_factor_that_makes_the_test_pass_quotes_the_baseline() {
+    // Odd seeds fail and the baseline seed is 1, so a new seed per run makes the
+    // test pass more often. The evidence should show seeds that pass, and the
+    // output of the baseline's failure, which is the failure to explain.
+    let t = trial(
+        "fails-less",
+        &["--runs", "12", "--factors", "seed"],
+        &[
+            "sh",
+            "-c",
+            "echo \"seed {seed} is odd\"; exit $(( {seed} % 2 ))",
+        ],
+    );
+    assert_eq!(t.verdict("seed"), "FAILS LESS WITH IT", "{}", t.text);
+    assert!(t.text.contains("  passing seeds: "), "{}", t.text);
+    assert!(
+        t.text.contains(
+            "first failing baseline run: run 1, exit 1, output ends:\n    | seed 1 is odd"
+        ),
+        "{}",
+        t.text
+    );
 }

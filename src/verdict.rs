@@ -20,6 +20,9 @@ pub enum Verdict {
         runs_needed: Option<u64>,
     },
     NotTried(String),
+    /// The trial stopped early because nothing passed anywhere: the test looks
+    /// broken, and more runs would not change that.
+    NotJudged,
 }
 
 impl Verdict {
@@ -30,6 +33,7 @@ impl Verdict {
             Verdict::NotGuilty { .. } => "NOT GUILTY",
             Verdict::CannotTell { .. } => "NOT ENOUGH RUNS TO TELL",
             Verdict::NotTried(_) => "NOT TRIED",
+            Verdict::NotJudged => "NOT JUDGED",
         }
     }
 
@@ -180,6 +184,20 @@ mod tests {
     }
 
     #[test]
+    fn large_arms_are_judged_in_reasonable_time() {
+        // The report suggests run counts in the thousands ("--runs 3903"), so a
+        // trial of that size must be judgeable. Judging once took about 100 s per
+        // factor at 2000 runs per arm in a release build, because every log
+        // factorial was summed from scratch. The bound is loose on purpose: it
+        // catches that cost, not normal variation on a busy machine.
+        let started = std::time::Instant::now();
+        let v = judge(c(1000, 2000, 1030, 2000), 0.05 / 8.0);
+        assert!(matches!(v, Verdict::NotGuilty { .. }), "{v:?}");
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(20), "took {took:?}");
+    }
+
+    #[test]
     fn repetition_interval_covers_the_rate() {
         let r = repetition(3, 30).unwrap();
         assert!(r.low < 0.1 && r.high > 0.1);
@@ -194,9 +212,11 @@ mod tests {
             Verdict::NotGuilty { floor: None },
             Verdict::CannotTell { runs_needed: None },
             Verdict::NotTried(String::new()),
+            Verdict::NotJudged,
         ];
         let mut labels: Vec<&str> = all.iter().map(Verdict::label).collect();
+        labels.sort();
         labels.dedup();
-        assert_eq!(labels.len(), 5);
+        assert_eq!(labels.len(), 6);
     }
 }

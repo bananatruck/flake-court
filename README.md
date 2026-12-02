@@ -18,7 +18,7 @@ cargo build --release
 ./target/release/flake-court trial -- bash samples/shell/locale_decimal.sh
 ```
 
-The trial takes a few seconds and ends like this (real output, abridged):
+The trial takes about 7 to 15 seconds on a two-core machine (8 arms of 30 runs each) and ends like this (real output, abridged):
 
 ```text
 FACTOR        BASELINE   WITH IT        p  VERDICT
@@ -48,7 +48,7 @@ VERDICT: guilty: locale.
 | `seed` | `{seed}` in the command is a fixed value (1) | a new seed per run | `{seed}` in the command, or `--seed-env NAME` |
 | `order` | `{order}` is `forward` | `{order}` is `reverse` | `{order}` in the command |
 | `tz` | `TZ=UTC` | +14:00, -03:30, +05:45 and -11:00, as POSIX TZ strings that need no zone database | - |
-| `locale` | `LC_ALL=C` | de_DE.UTF-8 and tr_TR.UTF-8, installed or compiled with `localedef` into `~/.cache/flake-court`, plus another installed locale | a locale that is installed or can be compiled |
+| `locale` | `LC_ALL=C` | de_DE.UTF-8 and tr_TR.UTF-8, installed or compiled with `localedef` into `~/.cache/flake-court`, plus other installed locales up to three in all | a locale that is installed or can be compiled |
 | `clock` | real time | a libfaketime-compatible library in `LD_PRELOAD`, starting ten seconds before a month end, a leap day, a year end and the 2038 edge | libfaketime, found in the usual paths or given with `--faketime-lib` |
 | `cpu` | no extra load | four busy threads per core while the test runs | - |
 | `parallel` | one copy | three other copies of the command started 50 ms before the observed one | - |
@@ -64,10 +64,12 @@ A factor that is not available is reported as NOT TRIED with the reason, never a
 - Each factor arm is compared with the baseline by a two-sided Fisher exact test on the pass and fail counts.
 - The significance level is `--alpha` (default 0.05) divided by the number of comparisons (Bonferroni), so trying more factors does not make a false conviction more likely.
 - GUILTY means significantly more failures with the factor; FAILS LESS WITH IT means significantly fewer.
+  The closing VERDICT line names both kinds: a factor that makes the test pass points at the baseline's own setting of it (a fixed seed, `forward` order, `LC_ALL=C`) as the cause.
 - NOT GUILTY means no difference, from arms large enough to have convicted; the notes give the smallest failure count that would have convicted.
 - NOT ENOUGH RUNS TO TELL means either that no outcome of this many runs could have been significant, or that the rates differ within chance; in that case the notes estimate how many runs per arm would settle it if the rates held.
 - The baseline alone answers "is it flaky with nothing changed": its failure count comes with an exact (Clopper-Pearson) 95% interval.
-- If the first 10 runs of every arm fail, the test is broken rather than flaky, and the trial stops with the first failure's output.
+- If the first 10 runs of every arm fail, the test is broken rather than flaky, and the trial stops with the first failure's output; every factor that was compared is then NOT JUDGED.
+- A command that cannot be started (not found, not executable) is an error, not a failed run: the trial stops at once with exit status 1 and gives no verdict.
 - Under each guilty factor the report shows which values failed (seeds, time zones, locales, fake start times) and the end of the first failing run's output.
 - `--trial-seed N` repeats a trial with exactly the same factor values; `--json PATH` writes every run with its settings, exit status and duration.
 
@@ -103,7 +105,7 @@ flake-court probe [OPTIONS] [-- <command>]
   --trial-seed N      seed for the factor values, to repeat a trial exactly
   --baseline-seed N   the fixed seed of the baseline arm (default 1)
   --seed-env NAME     also pass the seed in this environment variable
-  --copies N          copies running at once for the parallel factor (default 4)
+  --copies N          copies running at once for the parallel factor (2 to 64, default 4)
   --faketime-lib PATH a libfaketime-compatible library for the clock factor
   --cache-dir PATH    where compiled locales are kept
   --json PATH         write every run and verdict as JSON
@@ -111,13 +113,17 @@ flake-court probe [OPTIONS] [-- <command>]
   --quiet             no progress line
 ```
 
+Exit status: 0 when the trial finished, whatever the verdict (read the verdict from the report or from `--json`); 1 for an error, such as a command that could not be started or a file that could not be written; 2 for a usage error; 130 when interrupted.
+
 The command runs directly, not through a shell; use `sh -c '...'` for pipes or `&&`.
 Each run also gets `FLAKE_COURT_SEED` and `FLAKE_COURT_ORDER` in its environment.
 For a runner that shuffles by seed, pass the seed through: for example `-- cargo test my_test -- -Z unstable-options --shuffle-seed {seed}` on nightly, or `--seed-env PYTHONHASHSEED` for hash-order effects in Python.
 
 ## How it works
 
-- `src/runner.rs` starts each copy in its own process group with its output in a log file; at the end of the run, or on timeout, the whole group is killed, so a test cannot leave a server running into the next run.
+- `src/runner.rs` starts each copy in its own process group and reads its output through a pipe, keeping the last 1 MiB in a log file (earlier output is dropped, so a test that floods its output cannot fill the disk); at the end of the run, or on timeout, the whole group is killed, so a test cannot leave a server running into the next run.
+  Because each run has its own group, Ctrl-C at the terminal reaches only Flake Court: it then kills the running test's group, removes the run directories (unless `--keep`), and exits with status 130 without a verdict.
+  SIGTERM and SIGHUP do the same.
 - For the network factor the child calls `unshare(CLONE_NEWUSER | CLONE_NEWNET)` between fork and exec, maps its own user and group to themselves, and brings up loopback, so the test keeps its user id and loses every interface but `lo`.
   `probe` checks this by running a copy of itself in the namespace and confirming it sees only `lo` and can use it.
 - `src/factors.rs` probes the machine: placeholders in the command, `locale -a` and `localedef`, the libfaketime paths.
@@ -139,6 +145,7 @@ For a runner that shuffles by seed, pass the seed through: for example `-- cargo
   Four parallel copies on a two-core machine are also CPU pressure, so a timing test can be convicted by both.
 - The baseline uses `LC_ALL=C` and `TZ=UTC`; a test that only passes in another locale or zone will show as broken or as FAILS LESS WITH IT.
 - A test that hangs costs `--timeout` seconds per run, in every arm.
+- A process that leaves the run's process group (for example a daemon started with `setsid`) is not killed at the end of the run, and if it keeps the test's output open, each run waits up to 2 seconds more for the output to end.
 - Statistics: Bonferroni is conservative, and the "runs needed" estimate assumes the observed rates hold.
 - Factors can cancel each other in the combined arm (for example, each copy in its own network namespace has its own ports); the report says so when a single factor is guilty and the combined arm is not.
 
@@ -154,6 +161,17 @@ cargo build --release
 `cargo test` runs the unit tests (statistics against hand-computed and textbook values, verdict rules, settings, argument parsing), then `tests/samples.rs`, which puts every sample on trial and checks the verdicts, then `tests/timing.rs`, which runs the deadline sample alone so other tests do not load the machine while it measures contention.
 The locale, clock and network checks skip themselves, with a message, where the machine cannot provide the factor.
 CI runs the same four commands (`.github/workflows/ci.yml`).
+
+### What the tests changed
+
+Each item names the commit and the test that holds it in place.
+
+- The locale sample breaks only under a decimal comma, so an installed `en_US` was no test of it: the locale factor now always tries `de_DE.UTF-8` and `tr_TR.UTF-8`, compiling them if needed (commit `f705c29`, `locale_sample_convicts_the_locale_when_one_is_available`).
+- The trial of `port_clash` convicted `parallel` but acquitted the combined arm, because in its own network namespace each copy has its own ports; the report now says so instead of looking self-contradictory (commit `7955a53`, `port_sample_convicts_parallel_copies`).
+- Judging arms of 2000 runs took about 100 seconds per factor in a release build, while the report itself suggests run counts in the thousands; log factorials are now cached (`large_arms_are_judged_in_reasonable_time`).
+- A command that could not be started used to count as ten failed runs and a "broken" test; it is now an error with no verdict (`a_command_that_cannot_start_is_an_error_not_evidence`).
+- Ctrl-C used to leave the running test behind, because each run has its own process group; Flake Court now kills it and cleans up (`an_interrupt_stops_the_running_test_and_cleans_up`).
+- A baseline that always failed while one factor made the test pass ended with "no factor convicted"; the closing verdict now names that factor (`a_factor_that_makes_the_test_pass_is_named_in_the_verdict`).
 
 ## Third-party parts
 

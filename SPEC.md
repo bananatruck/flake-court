@@ -46,9 +46,11 @@ The baseline also fixes `TZ=UTC`, `LC_ALL=C`, `LANG=C` and a fresh `TMPDIR`, so 
 - NOT GUILTY: not significant, the failure rates are equal (or differ by less than 5000 runs per arm could settle), and the arms were large enough to convict; the report states the smallest failure count with the factor that would have convicted.
 - NOT ENOUGH RUNS TO TELL: either even the most lopsided possible result with these arm sizes could not reach the significance level, or the rates differ but within chance; in the second case the report estimates the runs per arm that would settle it if the rates held.
 - NOT TRIED: the factor is not available here, or was left out, with the reason.
+- NOT JUDGED: the trial stopped early because the test looks broken (see below); more runs would not change that.
 - Repetition: if the baseline arm fails at all, the test is flaky with nothing varied; the report gives the failure count and an exact (Clopper-Pearson) 95% interval for the failure rate.
 - If the first 10 runs of every arm all fail, the test is broken, not flaky, and the trial stops early with the first failure's output.
   If some arm passes while the baseline fails, the trial goes on: the factor that makes the test pass is the finding (FAILS LESS WITH IT).
+- A run whose command could not be started is not evidence: the trial stops with an error naming the arm and run, and no verdict is given.
 
 ## Out of scope
 
@@ -85,5 +87,5 @@ Each sample is flaky for one known reason.
 
 ## Demo script
 
-`submission/demo.sh` builds the tool and the Rust samples, then puts four samples on trial with the full factor set and shows one JSON evidence record.
+`submission/demo.sh` builds the tool and the Rust samples, then puts three samples on trial with the full factor set and shows one JSON evidence record.
 The video is a terminal capture of that script, rendered with captions; nothing in it is typed by hand.
