@@ -1,6 +1,6 @@
 # Flake Court - Devpost submission text
 
-Video: VIDEO_URL_PENDING
+Video: https://youtu.be/euhZ-6rdkHc
 
 ## Tagline
 
