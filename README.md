@@ -64,6 +64,7 @@ A factor that is not available is reported as NOT TRIED with the reason, never a
 - Each factor arm is compared with the baseline by a two-sided Fisher exact test on the pass and fail counts.
 - The significance level is `--alpha` (default 0.05) divided by the number of comparisons (Bonferroni), so trying more factors does not make a false conviction more likely.
 - GUILTY means significantly more failures with the factor; FAILS LESS WITH IT means significantly fewer.
+  The closing VERDICT line names both kinds: a factor that makes the test pass points at the baseline's own setting of it (a fixed seed, `forward` order, `LC_ALL=C`) as the cause.
 - NOT GUILTY means no difference, from arms large enough to have convicted; the notes give the smallest failure count that would have convicted.
 - NOT ENOUGH RUNS TO TELL means either that no outcome of this many runs could have been significant, or that the rates differ within chance; in that case the notes estimate how many runs per arm would settle it if the rates held.
 - The baseline alone answers "is it flaky with nothing changed": its failure count comes with an exact (Clopper-Pearson) 95% interval.

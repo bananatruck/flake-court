@@ -368,12 +368,30 @@ pub fn summary(j: &Judgement) -> String {
     if j.stopped_early {
         return "VERDICT: no trial. Fix the test so that it can pass, then try again.".into();
     }
-    let single: Vec<&str> = j
-        .rows
-        .iter()
-        .filter(|r| r.name != "all at once" && r.verdict == Verdict::Guilty)
-        .map(|r| r.name.as_str())
-        .collect();
+    let single_with = |v: Verdict| -> Vec<&str> {
+        j.rows
+            .iter()
+            .filter(|r| r.name != "all at once" && r.verdict == v)
+            .map(|r| r.name.as_str())
+            .collect()
+    };
+    let single = single_with(Verdict::Guilty);
+    // A factor that makes the test pass is a finding too (SPEC.md): the
+    // baseline's own setting of that factor is what makes the test fail.
+    let passes_with = single_with(Verdict::FailsLess);
+    if !passes_with.is_empty() {
+        let names = passes_with.join(", ");
+        return if single.is_empty() {
+            format!(
+                "VERDICT: fails less with: {names}. The baseline's setting of that factor is what makes the test fail."
+            )
+        } else {
+            format!(
+                "VERDICT: guilty: {}. The test also fails less with: {names}.",
+                single.join(", ")
+            )
+        };
+    }
     let combined_guilty = j
         .rows
         .iter()
@@ -543,6 +561,47 @@ mod tests {
         assert_eq!(fmt_p(0.00001), "<0.0001");
         assert_eq!(fmt_p(1.0), "1");
         assert_eq!(fmt_p(0.01234), "0.0123");
+    }
+
+    fn judgement(rows: &[(&str, Verdict)], base_failed: u64) -> Judgement {
+        Judgement {
+            alpha: 0.05,
+            comparisons: rows.len(),
+            threshold: 0.05 / rows.len() as f64,
+            repetition: verdict::repetition(base_failed, 30),
+            rows: rows
+                .iter()
+                .map(|(name, v)| Row {
+                    name: name.to_string(),
+                    change: String::new(),
+                    verdict: v.clone(),
+                    counts: None,
+                    arm: None,
+                })
+                .collect(),
+            stopped_early: false,
+        }
+    }
+
+    #[test]
+    fn a_factor_that_makes_the_test_pass_is_named_in_the_verdict() {
+        let quiet = Verdict::NotGuilty { floor: Some(9) };
+        let j = judgement(&[("tz", quiet.clone()), ("order", Verdict::FailsLess)], 30);
+        let s = summary(&j);
+        assert!(s.starts_with("VERDICT: fails less with: order."), "{s}");
+        assert!(!s.contains("no factor convicted"), "{s}");
+        let j = judgement(
+            &[
+                ("tz", Verdict::Guilty),
+                ("order", Verdict::FailsLess),
+                ("tmp", quiet),
+            ],
+            10,
+        );
+        assert_eq!(
+            summary(&j),
+            "VERDICT: guilty: tz. The test also fails less with: order."
+        );
     }
 
     #[test]
