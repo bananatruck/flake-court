@@ -11,7 +11,7 @@ Put a flaky test on trial: rerun it under controlled changes and convict the fac
 ### Check it in two minutes
 
 On Linux with Rust and Python 3: `cargo build --release`, then `./target/release/flake-court trial -- bash samples/shell/locale_decimal.sh`.
-In a few seconds it prints a verdict table: locale GUILTY (0 of 30 failures without it, 30 of 30 with it), every other factor NOT GUILTY, and the line of output that proves it (`expected '1999.00 EUR', got '1999,00 EUR'`).
+In about 7 to 15 seconds on a two-core machine it prints a verdict table: locale GUILTY (0 of 30 failures without it, 30 of 30 with it), every other factor NOT GUILTY, and the line of output that proves it (`expected '1999.00 EUR', got '1999,00 EUR'`).
 `bash submission/demo.sh` runs everything shown in the video.
 
 ### Inspiration

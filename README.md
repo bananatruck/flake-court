@@ -18,7 +18,7 @@ cargo build --release
 ./target/release/flake-court trial -- bash samples/shell/locale_decimal.sh
 ```
 
-The trial takes a few seconds and ends like this (real output, abridged):
+The trial takes about 7 to 15 seconds on a two-core machine (8 arms of 30 runs each) and ends like this (real output, abridged):
 
 ```text
 FACTOR        BASELINE   WITH IT        p  VERDICT
@@ -48,7 +48,7 @@ VERDICT: guilty: locale.
 | `seed` | `{seed}` in the command is a fixed value (1) | a new seed per run | `{seed}` in the command, or `--seed-env NAME` |
 | `order` | `{order}` is `forward` | `{order}` is `reverse` | `{order}` in the command |
 | `tz` | `TZ=UTC` | +14:00, -03:30, +05:45 and -11:00, as POSIX TZ strings that need no zone database | - |
-| `locale` | `LC_ALL=C` | de_DE.UTF-8 and tr_TR.UTF-8, installed or compiled with `localedef` into `~/.cache/flake-court`, plus another installed locale | a locale that is installed or can be compiled |
+| `locale` | `LC_ALL=C` | de_DE.UTF-8 and tr_TR.UTF-8, installed or compiled with `localedef` into `~/.cache/flake-court`, plus other installed locales up to three in all | a locale that is installed or can be compiled |
 | `clock` | real time | a libfaketime-compatible library in `LD_PRELOAD`, starting ten seconds before a month end, a leap day, a year end and the 2038 edge | libfaketime, found in the usual paths or given with `--faketime-lib` |
 | `cpu` | no extra load | four busy threads per core while the test runs | - |
 | `parallel` | one copy | three other copies of the command started 50 ms before the observed one | - |
