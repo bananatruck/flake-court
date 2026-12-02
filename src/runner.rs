@@ -286,6 +286,10 @@ impl OutputTail {
     }
 }
 
+// limit: a process that calls setsid() leaves the group and survives
+// kill_group; becoming a child subreaper (PR_SET_CHILD_SUBREAPER) and killing
+// reparented orphans would catch it.
+
 /// Run one copy to the end.
 pub fn run(spec: &RunSpec) -> Outcome {
     match start(spec) {

@@ -145,6 +145,7 @@ For a runner that shuffles by seed, pass the seed through: for example `-- cargo
   Four parallel copies on a two-core machine are also CPU pressure, so a timing test can be convicted by both.
 - The baseline uses `LC_ALL=C` and `TZ=UTC`; a test that only passes in another locale or zone will show as broken or as FAILS LESS WITH IT.
 - A test that hangs costs `--timeout` seconds per run, in every arm.
+- A process that leaves the run's process group (for example a daemon started with `setsid`) is not killed at the end of the run, and if it keeps the test's output open, each run waits up to 2 seconds more for the output to end.
 - Statistics: Bonferroni is conservative, and the "runs needed" estimate assumes the observed rates hold.
 - Factors can cancel each other in the combined arm (for example, each copy in its own network namespace has its own ports); the report says so when a single factor is guilty and the combined arm is not.
 
