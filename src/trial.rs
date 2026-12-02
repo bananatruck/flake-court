@@ -1,0 +1,457 @@
+//! Running the trial: one baseline arm, one arm per factor, and one arm with
+//! every factor at once, interleaved run by run.
+
+use crate::factors::{self, Capabilities, Factor};
+use crate::runner::{self, Exit, RunSpec};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub argv: Vec<String>,
+    pub runs: u64,
+    pub factors: Vec<Factor>,
+    pub timeout: Duration,
+    pub trial_seed: u64,
+    pub baseline_seed: u64,
+    pub seed_env: Option<String>,
+    pub copies: u32,
+    pub stagger: Duration,
+    pub hogs_per_core: u32,
+    pub work_dir: PathBuf,
+    pub progress: bool,
+}
+
+/// An arm is a set of factors switched on; the baseline has none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Arm {
+    pub name: String,
+    pub factors: Vec<Factor>,
+}
+
+/// The values one run was given, kept as evidence.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    pub seed: u64,
+    pub order: String,
+    pub tz: String,
+    pub locale: String,
+    pub faketime: Option<String>,
+    pub cpu_load: bool,
+    pub copies: u32,
+    pub shared_tmp: bool,
+    pub network_off: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunRecord {
+    pub index: u64,
+    pub settings: Settings,
+    pub exit: Exit,
+    pub millis: u128,
+    pub log: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArmResult {
+    pub arm: Arm,
+    pub runs: Vec<RunRecord>,
+}
+
+impl ArmResult {
+    pub fn failed(&self) -> u64 {
+        self.runs.iter().filter(|r| !r.exit.passed()).count() as u64
+    }
+    pub fn total(&self) -> u64 {
+        self.runs.len() as u64
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TrialResult {
+    pub arms: Vec<ArmResult>,
+    /// Set when the trial stopped because the baseline failed every early run.
+    pub stopped_early: bool,
+}
+
+/// How many runs of every arm must all fail before the trial gives up on a
+/// test that looks broken rather than flaky.
+pub const BROKEN_AFTER: u64 = 10;
+
+pub fn plan_arms(factors: &[Factor], combined: bool) -> Vec<Arm> {
+    let mut arms = vec![Arm {
+        name: "baseline".into(),
+        factors: vec![],
+    }];
+    for &f in factors {
+        arms.push(Arm {
+            name: f.name().into(),
+            factors: vec![f],
+        });
+    }
+    if combined && factors.len() > 1 {
+        arms.push(Arm {
+            name: "all at once".into(),
+            factors: factors.to_vec(),
+        });
+    }
+    arms
+}
+
+/// The settings for run `index` of an arm. Values that cycle (time zones,
+/// locales, fake times) cycle by run index, so every value gets used.
+pub fn settings_for(
+    cfg: &Config,
+    caps: &Capabilities,
+    arm: &Arm,
+    arm_index: usize,
+    index: u64,
+) -> Settings {
+    let on = |f: Factor| arm.factors.contains(&f);
+    let i = index as usize;
+    let seed = if on(Factor::Seed) {
+        let mut s = cfg.trial_seed ^ ((arm_index as u64) << 48) ^ index;
+        factors::splitmix64(&mut s) % (1 << 32)
+    } else {
+        cfg.baseline_seed
+    };
+    let locale = match (&caps.locale, on(Factor::Locale)) {
+        (Ok(set), true) => set.names[i % set.names.len()].clone(),
+        _ => "C".to_string(),
+    };
+    Settings {
+        seed,
+        order: if on(Factor::Order) {
+            "reverse"
+        } else {
+            "forward"
+        }
+        .into(),
+        tz: if on(Factor::Tz) {
+            factors::TIME_ZONES[i % factors::TIME_ZONES.len()]
+        } else {
+            "UTC"
+        }
+        .into(),
+        locale,
+        faketime: on(Factor::Clock)
+            .then(|| factors::FAKE_TIMES[i % factors::FAKE_TIMES.len()].to_string()),
+        cpu_load: on(Factor::Cpu),
+        copies: if on(Factor::Parallel) { cfg.copies } else { 1 },
+        shared_tmp: on(Factor::Tmp),
+        network_off: on(Factor::Network),
+    }
+}
+
+/// Turn settings into the command and environment of one copy.
+pub fn spec_for(
+    cfg: &Config,
+    caps: &Capabilities,
+    s: &Settings,
+    tmpdir: &Path,
+    log: PathBuf,
+) -> RunSpec {
+    let mut set_env = vec![
+        ("TZ".to_string(), s.tz.clone()),
+        ("LC_ALL".to_string(), s.locale.clone()),
+        ("LANG".to_string(), s.locale.clone()),
+        ("FLAKE_COURT_SEED".to_string(), s.seed.to_string()),
+        ("FLAKE_COURT_ORDER".to_string(), s.order.clone()),
+    ];
+    for k in ["TMPDIR", "TMP", "TEMP"] {
+        set_env.push((k.to_string(), tmpdir.display().to_string()));
+    }
+    let mut remove_env = vec!["LANGUAGE".to_string()];
+    if let Some(name) = &cfg.seed_env {
+        set_env.push((name.clone(), s.seed.to_string()));
+    }
+    match &caps.locale {
+        Ok(set) if s.locale != "C" && set.locpath.is_some() => {
+            let p = set.locpath.as_ref().unwrap();
+            set_env.push(("LOCPATH".into(), p.display().to_string()));
+        }
+        _ => remove_env.push("LOCPATH".into()),
+    }
+    if let (Some(ft), Ok(lib)) = (&s.faketime, &caps.clock) {
+        let mut preload = lib.display().to_string();
+        if let Ok(old) = std::env::var("LD_PRELOAD") {
+            if !old.is_empty() {
+                preload = format!("{preload}:{old}");
+            }
+        }
+        set_env.push(("LD_PRELOAD".into(), preload));
+        set_env.push(("FAKETIME".into(), ft.clone()));
+        // Keep monotonic clocks real, so timeouts inside the test still work.
+        set_env.push(("DONT_FAKE_MONOTONIC".into(), "1".into()));
+    } else {
+        remove_env.push("FAKETIME".into());
+    }
+    RunSpec {
+        argv: factors::fill_placeholders(&cfg.argv, s.seed, &s.order),
+        set_env,
+        remove_env,
+        timeout: cfg.timeout,
+        log,
+        isolate_network: s.network_off,
+    }
+}
+
+/// Busy threads that keep every core loaded until dropped.
+struct CpuLoad {
+    stop: Arc<AtomicBool>,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl CpuLoad {
+    fn start(n: usize) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let threads = (0..n)
+            .map(|_| {
+                let stop = stop.clone();
+                thread::spawn(move || {
+                    let mut x: u64 = 1;
+                    while !stop.load(Ordering::Relaxed) {
+                        for _ in 0..10_000 {
+                            x = std::hint::black_box(
+                                x.wrapping_mul(6364136223846793005).wrapping_add(1),
+                            );
+                        }
+                    }
+                })
+            })
+            .collect();
+        CpuLoad { stop, threads }
+    }
+}
+
+impl Drop for CpuLoad {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+pub fn cores() -> usize {
+    thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+fn fresh_dir(path: &Path) -> std::io::Result<()> {
+    let _ = std::fs::remove_dir_all(path);
+    std::fs::create_dir_all(path)
+}
+
+/// Run one observed copy (plus siblings for the parallel factor).
+fn run_one(
+    cfg: &Config,
+    caps: &Capabilities,
+    s: &Settings,
+    arm_dir: &Path,
+    index: u64,
+) -> (Exit, u128, PathBuf) {
+    let run_dir = arm_dir.join(format!("run-{index}"));
+    let _ = fresh_dir(&run_dir);
+    let tmpdir = if s.shared_tmp {
+        let shared = arm_dir.join("shared-tmp");
+        let _ = std::fs::create_dir_all(&shared);
+        shared
+    } else {
+        let t = run_dir.join("tmp");
+        let _ = std::fs::create_dir_all(&t);
+        t
+    };
+    let _load = s
+        .cpu_load
+        .then(|| CpuLoad::start(cores() * cfg.hogs_per_core as usize));
+    let mut siblings = Vec::new();
+    for c in 1..s.copies {
+        let sib_tmp = run_dir.join(format!("tmp-copy-{c}"));
+        let _ = std::fs::create_dir_all(&sib_tmp);
+        let spec = spec_for(
+            cfg,
+            caps,
+            s,
+            &sib_tmp,
+            run_dir.join(format!("copy-{c}.log")),
+        );
+        if let Ok(r) = runner::start(&spec) {
+            siblings.push(r);
+        }
+    }
+    if !siblings.is_empty() {
+        thread::sleep(cfg.stagger);
+    }
+    let log = run_dir.join("output.log");
+    let outcome = runner::run(&spec_for(cfg, caps, s, &tmpdir, log.clone()));
+    for sib in siblings {
+        let _ = sib.wait();
+    }
+    (outcome.exit, outcome.duration.as_millis(), log)
+}
+
+pub fn run_trial(cfg: &Config, caps: &Capabilities, arms: &[Arm]) -> TrialResult {
+    let mut results: Vec<ArmResult> = arms
+        .iter()
+        .map(|a| ArmResult {
+            arm: a.clone(),
+            runs: Vec::new(),
+        })
+        .collect();
+    let mut stopped_early = false;
+    for index in 0..cfg.runs {
+        if cfg.progress {
+            eprint!("\rrun {}/{} of {} arms", index + 1, cfg.runs, arms.len());
+        }
+        for (ai, arm) in arms.iter().enumerate() {
+            let s = settings_for(cfg, caps, arm, ai, index);
+            let arm_dir = cfg.work_dir.join(format!("arm-{ai}"));
+            let _ = std::fs::create_dir_all(&arm_dir);
+            let (exit, millis, log) = run_one(cfg, caps, &s, &arm_dir, index);
+            results[ai].runs.push(RunRecord {
+                index,
+                settings: s,
+                exit,
+                millis,
+                log,
+            });
+        }
+        // Stop only when nothing passes anywhere: if some arm passes, the factor
+        // that makes the test pass is itself the finding.
+        let base = &results[0];
+        let nothing_passed = results.iter().all(|a| a.failed() == a.total());
+        if base.total() == BROKEN_AFTER.min(cfg.runs) && nothing_passed {
+            stopped_early = true;
+            break;
+        }
+    }
+    if cfg.progress {
+        eprintln!();
+    }
+    TrialResult {
+        arms: results,
+        stopped_early,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::factors::LocaleSet;
+
+    fn cfg() -> Config {
+        Config {
+            argv: vec!["t".into(), "{seed}".into(), "{order}".into()],
+            runs: 4,
+            factors: vec![Factor::Seed, Factor::Tz],
+            timeout: Duration::from_secs(5),
+            trial_seed: 9,
+            baseline_seed: 1,
+            seed_env: Some("PYTHONHASHSEED".into()),
+            copies: 3,
+            stagger: Duration::from_millis(1),
+            hogs_per_core: 1,
+            work_dir: std::env::temp_dir(),
+            progress: false,
+        }
+    }
+
+    fn caps() -> Capabilities {
+        Capabilities {
+            seed: Ok(()),
+            order: Ok(()),
+            locale: Ok(LocaleSet {
+                names: vec!["de_DE.UTF-8".into()],
+                locpath: Some("/cache/locales".into()),
+            }),
+            clock: Err("none".into()),
+            network: Ok(()),
+        }
+    }
+
+    #[test]
+    fn arms_are_baseline_then_each_factor_then_all() {
+        let arms = plan_arms(&[Factor::Seed, Factor::Tz], true);
+        let names: Vec<&str> = arms.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["baseline", "seed", "tz", "all at once"]);
+        assert_eq!(plan_arms(&[Factor::Seed], true).len(), 2);
+        assert_eq!(plan_arms(&[Factor::Seed, Factor::Tz], false).len(), 3);
+    }
+
+    #[test]
+    fn baseline_holds_everything_fixed() {
+        let c = cfg();
+        let base = &plan_arms(&c.factors, true)[0];
+        let a = settings_for(&c, &caps(), base, 0, 0);
+        let b = settings_for(&c, &caps(), base, 0, 3);
+        assert_eq!(a, b);
+        assert_eq!(a.seed, 1);
+        assert_eq!(a.tz, "UTC");
+        assert_eq!(a.locale, "C");
+        assert_eq!(a.order, "forward");
+        assert_eq!(a.copies, 1);
+    }
+
+    #[test]
+    fn a_factor_arm_changes_only_its_factor() {
+        let c = cfg();
+        let arms = plan_arms(&c.factors, true);
+        let base = settings_for(&c, &caps(), &arms[0], 0, 2);
+        let seed = settings_for(&c, &caps(), &arms[1], 1, 2);
+        assert_ne!(seed.seed, base.seed);
+        assert_eq!(
+            Settings {
+                seed: base.seed,
+                ..seed.clone()
+            },
+            base
+        );
+        let tz = settings_for(&c, &caps(), &arms[2], 2, 2);
+        assert_eq!(tz.tz, factors::TIME_ZONES[2]);
+        assert_eq!(
+            Settings {
+                tz: base.tz.clone(),
+                ..tz
+            },
+            base
+        );
+    }
+
+    #[test]
+    fn seeds_differ_by_run_and_reproduce_by_trial_seed() {
+        let c = cfg();
+        let arm = &plan_arms(&c.factors, true)[1];
+        let s0 = settings_for(&c, &caps(), arm, 1, 0).seed;
+        let s1 = settings_for(&c, &caps(), arm, 1, 1).seed;
+        assert_ne!(s0, s1);
+        assert_eq!(s0, settings_for(&c, &caps(), arm, 1, 0).seed);
+    }
+
+    #[test]
+    fn spec_sets_the_environment_the_settings_name() {
+        let c = cfg();
+        let arm = Arm {
+            name: "locale".into(),
+            factors: vec![Factor::Locale],
+        };
+        let s = settings_for(&c, &caps(), &arm, 1, 0);
+        let spec = spec_for(&c, &caps(), &s, Path::new("/tmp/x"), "/tmp/x/log".into());
+        let get = |k: &str| {
+            spec.set_env
+                .iter()
+                .rev()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("LC_ALL"), Some("de_DE.UTF-8"));
+        assert_eq!(get("LOCPATH"), Some("/cache/locales"));
+        assert_eq!(get("TMPDIR"), Some("/tmp/x"));
+        assert_eq!(get("PYTHONHASHSEED"), Some("1"));
+        assert_eq!(spec.argv, ["t", "1", "forward"]);
+        assert!(!spec.isolate_network);
+        assert!(spec.remove_env.contains(&"FAKETIME".to_string()));
+    }
+}

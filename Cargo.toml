@@ -2,7 +2,7 @@
 name = "flake-court"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.82"
 description = "Put a flaky test on trial: rerun it under controlled changes and convict the factor that flips it."
 license = "MIT"
 repository = "https://github.com/bananatruck/flake-court"

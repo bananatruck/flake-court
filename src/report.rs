@@ -1,0 +1,540 @@
+//! The verdict table, the evidence under it, and the JSON record of every run.
+
+use crate::factors::{Capabilities, Factor, ALL};
+use crate::runner;
+use crate::trial::{ArmResult, Config, TrialResult};
+use crate::verdict::{self, Counts, Repetition, Verdict};
+use std::fmt::Write as _;
+
+/// One row of the verdict table.
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub name: String,
+    pub change: String,
+    pub verdict: Verdict,
+    pub counts: Option<Counts>,
+    pub arm: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Judgement {
+    pub alpha: f64,
+    pub comparisons: usize,
+    pub threshold: f64,
+    pub repetition: Option<Repetition>,
+    pub rows: Vec<Row>,
+    pub stopped_early: bool,
+}
+
+pub fn judge_trial(
+    cfg: &Config,
+    caps: &Capabilities,
+    result: &TrialResult,
+    alpha: f64,
+) -> Judgement {
+    let base = &result.arms[0];
+    let comparisons = (result.arms.len() - 1).max(1);
+    let threshold = alpha / comparisons as f64;
+    let counts = |a: &ArmResult| Counts {
+        base_fail: base.failed(),
+        base_runs: base.total(),
+        arm_fail: a.failed(),
+        arm_runs: a.total(),
+    };
+    let mut rows = Vec::new();
+    for f in ALL {
+        let arm = result
+            .arms
+            .iter()
+            .position(|a| a.arm.factors == [f] && a.arm.name == f.name());
+        let row = match (arm, caps.availability(f)) {
+            (Some(i), _) => {
+                let c = counts(&result.arms[i]);
+                Row {
+                    name: f.name().into(),
+                    change: f.change().into(),
+                    verdict: if result.stopped_early {
+                        Verdict::CannotTell { runs_needed: None }
+                    } else {
+                        verdict::judge(c, threshold)
+                    },
+                    counts: Some(c),
+                    arm: Some(i),
+                }
+            }
+            (None, Err(reason)) => Row {
+                name: f.name().into(),
+                change: f.change().into(),
+                verdict: Verdict::NotTried(reason),
+                counts: None,
+                arm: None,
+            },
+            (None, Ok(())) if !cfg.factors.contains(&f) => Row {
+                name: f.name().into(),
+                change: f.change().into(),
+                verdict: Verdict::NotTried("left out with --factors or --skip".into()),
+                counts: None,
+                arm: None,
+            },
+            (None, Ok(())) => continue,
+        };
+        rows.push(row);
+    }
+    if let Some(i) = result.arms.iter().position(|a| a.arm.name == "all at once") {
+        let c = counts(&result.arms[i]);
+        rows.push(Row {
+            name: "all at once".into(),
+            change: "every factor tried above, together".into(),
+            verdict: if result.stopped_early {
+                Verdict::CannotTell { runs_needed: None }
+            } else {
+                verdict::judge(c, threshold)
+            },
+            counts: Some(c),
+            arm: Some(i),
+        });
+    }
+    Judgement {
+        alpha,
+        comparisons,
+        threshold,
+        repetition: verdict::repetition(base.failed(), base.total()),
+        rows,
+        stopped_early: result.stopped_early,
+    }
+}
+
+pub fn fmt_p(p: f64) -> String {
+    if p < 0.0001 {
+        "<0.0001".into()
+    } else if p >= 0.9995 {
+        "1".into()
+    } else {
+        format!("{p:.4}")
+    }
+}
+
+fn pct(x: f64) -> String {
+    format!("{:.1}%", x * 100.0)
+}
+
+/// For a guilty factor: which values failed, so the report shows the cause and
+/// not only the count.
+fn evidence(f: Option<Factor>, arm: &ArmResult) -> Vec<String> {
+    let mut out = Vec::new();
+    let tally = |key: &dyn Fn(&crate::trial::RunRecord) -> String| {
+        let mut keys: Vec<(String, u64, u64)> = Vec::new();
+        for r in &arm.runs {
+            let k = key(r);
+            let failed = !r.exit.passed() as u64;
+            match keys.iter_mut().find(|(n, _, _)| *n == k) {
+                Some(e) => {
+                    e.1 += failed;
+                    e.2 += 1;
+                }
+                None => keys.push((k, failed, 1)),
+            }
+        }
+        keys.iter()
+            .map(|(k, f, n)| format!("{k}: {f}/{n} failed"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    match f {
+        Some(Factor::Seed) => {
+            let failing: Vec<String> = arm
+                .runs
+                .iter()
+                .filter(|r| !r.exit.passed())
+                .map(|r| r.settings.seed.to_string())
+                .collect();
+            let shown: Vec<&str> = failing.iter().take(6).map(String::as_str).collect();
+            let more = if failing.len() > 6 {
+                format!(" and {} more", failing.len() - 6)
+            } else {
+                String::new()
+            };
+            out.push(format!("failing seeds: {}{more}", shown.join(", ")));
+        }
+        Some(Factor::Tz) => out.push(format!("by TZ: {}", tally(&|r| r.settings.tz.clone()))),
+        Some(Factor::Locale) => out.push(format!(
+            "by locale: {}",
+            tally(&|r| r.settings.locale.clone())
+        )),
+        Some(Factor::Clock) => out.push(format!(
+            "by fake start time: {}",
+            tally(&|r| r.settings.faketime.clone().unwrap_or_default())
+        )),
+        Some(Factor::Tmp) => {
+            let first_fail = arm.runs.iter().position(|r| !r.exit.passed());
+            if let Some(i) = first_fail {
+                out.push(format!(
+                    "first failure at run {} in the shared TMPDIR; every run before it passed",
+                    i + 1
+                ));
+            }
+        }
+        _ => {}
+    }
+    if let Some(r) = arm.runs.iter().find(|r| !r.exit.passed()) {
+        out.push(format!(
+            "first failing run: run {}, {}, output ends:",
+            r.index + 1,
+            r.exit.describe()
+        ));
+        let t = runner::tail(&r.log, 3);
+        if t.is_empty() {
+            out.push("  | (no output)".into());
+        }
+        for line in t.lines() {
+            out.push(format!("  | {}", truncate(line, 110)));
+        }
+    }
+    out
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(n).collect();
+        t.push_str("...");
+        t
+    }
+}
+
+pub fn render_text(cfg: &Config, j: &Judgement, result: &TrialResult) -> String {
+    let mut o = String::new();
+    let _ = writeln!(o, "FLAKE COURT - trial of: {}", cfg.argv.join(" "));
+    let _ = writeln!(
+        o,
+        "{} runs per arm, arms interleaved run by run; trial seed {} (repeat with --trial-seed {})",
+        cfg.runs, cfg.trial_seed, cfg.trial_seed
+    );
+    let _ = writeln!(
+        o,
+        "Significance: {} / {} comparisons = {:.4} (Bonferroni), two-sided Fisher exact test",
+        cfg_alpha(j),
+        j.comparisons,
+        j.threshold
+    );
+    let _ = writeln!(o);
+    if let Some(r) = &j.repetition {
+        if j.stopped_early {
+            let _ = writeln!(
+                o,
+                "STOPPED: the first {} runs of every arm failed. Nothing tried makes the test pass, so it looks broken rather than flaky.",
+                r.runs
+            );
+        } else if r.failed == 0 {
+            let _ = writeln!(
+                o,
+                "Repetition alone: 0 of {} baseline runs failed (failure rate at most {}, 95% exact).",
+                r.runs,
+                pct(r.high)
+            );
+        } else if r.failed == r.runs {
+            let _ = writeln!(
+                o,
+                "Repetition alone: all {} baseline runs failed. The test fails as configured; look below for what makes it pass.",
+                r.runs
+            );
+        } else {
+            let _ = writeln!(
+                o,
+                "Repetition alone: {} of {} baseline runs failed with nothing varied (failure rate {} to {}, 95% exact).",
+                r.failed,
+                r.runs,
+                pct(r.low),
+                pct(r.high)
+            );
+            let _ = writeln!(
+                o,
+                "  The test is flaky even here: part of the cause is inside the test or in something this trial does not vary."
+            );
+        }
+    }
+    let _ = writeln!(o);
+    let _ = writeln!(
+        o,
+        "{:<12} {:>9} {:>9} {:>8}  VERDICT",
+        "FACTOR", "BASELINE", "WITH IT", "p"
+    );
+    for row in &j.rows {
+        let (b, w, p) = match &row.counts {
+            Some(c) => (
+                format!("{}/{}", c.base_fail, c.base_runs),
+                format!("{}/{}", c.arm_fail, c.arm_runs),
+                fmt_p(c.p_value()),
+            ),
+            None => ("-".into(), "-".into(), "-".into()),
+        };
+        let detail = match &row.verdict {
+            Verdict::NotTried(why) => format!(": {why}"),
+            _ => String::new(),
+        };
+        let _ = writeln!(
+            o,
+            "{:<12} {:>9} {:>9} {:>8}  {}{}",
+            row.name,
+            b,
+            w,
+            p,
+            row.verdict.label(),
+            detail
+        );
+    }
+    let _ = writeln!(o, "(BASELINE and WITH IT are failed/total runs.)");
+
+    let single_guilty = j
+        .rows
+        .iter()
+        .any(|r| r.name != "all at once" && r.verdict.is_significant());
+    let guilty: Vec<&Row> = j
+        .rows
+        .iter()
+        .filter(|r| r.verdict.is_significant())
+        .filter(|r| !(single_guilty && r.name == "all at once"))
+        .collect();
+    if !guilty.is_empty() {
+        let _ = writeln!(o);
+        let _ = writeln!(o, "EVIDENCE");
+        for row in &guilty {
+            let _ = writeln!(o, "{} - {}: {}", row.name, row.verdict.label(), row.change);
+            if let Some(i) = row.arm {
+                for line in evidence(Factor::parse(&row.name), &result.arms[i]) {
+                    let _ = writeln!(o, "  {line}");
+                }
+            }
+        }
+    }
+    // Group factors that share the same note, so the report stays short.
+    let mut notes: Vec<(String, Vec<&str>)> = Vec::new();
+    for r in &j.rows {
+        let note = match &r.verdict {
+            Verdict::NotGuilty { floor: Some(k) } => format!(
+                "no difference shown; these runs would have convicted at {} or more failures of {}.",
+                k,
+                r.counts.map_or(0, |c| c.arm_runs)
+            ),
+            Verdict::NotGuilty { floor: None } => {
+                "no difference shown, and no count of failures could have convicted in that direction.".into()
+            }
+            Verdict::CannotTell {
+                runs_needed: Some(m),
+            } => format!(
+                "the failure rates differ, but within chance; about {m} runs per arm would settle it if the rates held (--runs {m})."
+            ),
+            Verdict::CannotTell { runs_needed: None } if !j.stopped_early => {
+                "no outcome of this many runs could reach the significance level; use more --runs.".into()
+            }
+            _ => continue,
+        };
+        match notes.iter_mut().find(|(n, _)| *n == note) {
+            Some((_, names)) => names.push(&r.name),
+            None => notes.push((note, vec![&r.name])),
+        }
+    }
+    if !notes.is_empty() {
+        let _ = writeln!(o);
+        let _ = writeln!(o, "NOTES");
+        for (note, names) in notes {
+            let _ = writeln!(o, "  {}: {}", names.join(", "), note);
+        }
+    }
+    let _ = writeln!(o);
+    let _ = writeln!(o, "{}", summary(j));
+    o
+}
+
+fn cfg_alpha(j: &Judgement) -> String {
+    format!("{}", j.alpha)
+}
+
+pub fn summary(j: &Judgement) -> String {
+    if j.stopped_early {
+        return "VERDICT: no trial. Fix the test so that it can pass, then try again.".into();
+    }
+    let single: Vec<&str> = j
+        .rows
+        .iter()
+        .filter(|r| r.name != "all at once" && r.verdict == Verdict::Guilty)
+        .map(|r| r.name.as_str())
+        .collect();
+    let combined_guilty = j
+        .rows
+        .iter()
+        .any(|r| r.name == "all at once" && r.verdict == Verdict::Guilty);
+    let base_flaky = j.repetition.as_ref().is_some_and(|r| r.failed > 0);
+    match (single.as_slice(), combined_guilty, base_flaky) {
+        ([], true, _) => "VERDICT: no single factor convicted, but the test fails more with all of them at once: suspect an interaction, and try pairs with --factors.".into(),
+        ([], false, true) => "VERDICT: no factor convicted. The test fails with nothing varied, so look inside the test (races, unseeded randomness, real time).".into(),
+        ([], false, false) => "VERDICT: no factor convicted and no failure with nothing varied. If the test is flaky elsewhere, the cause is something this trial did not vary, or it needs more --runs.".into(),
+        (names, _, _) => format!("VERDICT: guilty: {}.", names.join(", ")),
+    }
+}
+
+pub fn json_escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(o, "\\u{:04x}", c as u32);
+            }
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+fn json_f64(x: f64) -> String {
+    if x.is_finite() {
+        format!("{x}")
+    } else {
+        "null".into()
+    }
+}
+
+fn json_opt_u64(x: Option<u64>) -> String {
+    x.map_or("null".into(), |v| v.to_string())
+}
+
+pub fn render_json(cfg: &Config, j: &Judgement, result: &TrialResult) -> String {
+    let mut o = String::new();
+    o.push_str("{\n");
+    let _ = writeln!(o, "  \"tool\": \"flake-court\",");
+    let _ = writeln!(
+        o,
+        "  \"version\": {},",
+        json_escape(env!("CARGO_PKG_VERSION"))
+    );
+    let argv: Vec<String> = cfg.argv.iter().map(|a| json_escape(a)).collect();
+    let _ = writeln!(o, "  \"command\": [{}],", argv.join(", "));
+    let _ = writeln!(o, "  \"runs_per_arm\": {},", cfg.runs);
+    let _ = writeln!(o, "  \"trial_seed\": {},", cfg.trial_seed);
+    let _ = writeln!(o, "  \"alpha\": {},", json_f64(j.alpha));
+    let _ = writeln!(o, "  \"comparisons\": {},", j.comparisons);
+    let _ = writeln!(o, "  \"threshold\": {},", json_f64(j.threshold));
+    let _ = writeln!(o, "  \"stopped_early\": {},", j.stopped_early);
+    match &j.repetition {
+        Some(r) => {
+            let _ = writeln!(
+                o,
+                "  \"repetition\": {{\"failed\": {}, \"runs\": {}, \"rate_low_95\": {}, \"rate_high_95\": {}}},",
+                r.failed,
+                r.runs,
+                json_f64(r.low),
+                json_f64(r.high)
+            );
+        }
+        None => o.push_str("  \"repetition\": null,\n"),
+    }
+    let _ = writeln!(o, "  \"summary\": {},", json_escape(&summary(j)));
+    o.push_str("  \"verdicts\": [\n");
+    for (i, row) in j.rows.iter().enumerate() {
+        let (floor, needed, reason) = match &row.verdict {
+            Verdict::NotGuilty { floor } => (*floor, None, None),
+            Verdict::CannotTell { runs_needed } => (None, *runs_needed, None),
+            Verdict::NotTried(r) => (None, None, Some(r.clone())),
+            _ => (None, None, None),
+        };
+        let counts = match &row.counts {
+            Some(c) => format!(
+                "\"baseline_failed\": {}, \"baseline_runs\": {}, \"failed\": {}, \"runs\": {}, \"p_value\": {}",
+                c.base_fail,
+                c.base_runs,
+                c.arm_fail,
+                c.arm_runs,
+                json_f64(c.p_value())
+            ),
+            None => "\"baseline_failed\": null, \"baseline_runs\": null, \"failed\": null, \"runs\": null, \"p_value\": null".into(),
+        };
+        let _ = write!(
+            o,
+            "    {{\"factor\": {}, \"change\": {}, \"verdict\": {}, {}, \"conviction_floor\": {}, \"runs_needed\": {}, \"not_tried_because\": {}}}",
+            json_escape(&row.name),
+            json_escape(&row.change),
+            json_escape(row.verdict.label()),
+            counts,
+            json_opt_u64(floor),
+            json_opt_u64(needed),
+            reason.map_or("null".into(), |r| json_escape(&r))
+        );
+        o.push_str(if i + 1 < j.rows.len() { ",\n" } else { "\n" });
+    }
+    o.push_str("  ],\n  \"arms\": [\n");
+    for (ai, arm) in result.arms.iter().enumerate() {
+        let fs: Vec<String> = arm
+            .arm
+            .factors
+            .iter()
+            .map(|f| json_escape(f.name()))
+            .collect();
+        let _ = writeln!(
+            o,
+            "    {{\"name\": {}, \"factors\": [{}], \"runs\": [",
+            json_escape(&arm.arm.name),
+            fs.join(", ")
+        );
+        for (ri, r) in arm.runs.iter().enumerate() {
+            let s = &r.settings;
+            let _ = write!(
+                o,
+                "      {{\"run\": {}, \"passed\": {}, \"exit\": {}, \"millis\": {}, \"seed\": {}, \"order\": {}, \"tz\": {}, \"locale\": {}, \"faketime\": {}, \"cpu_load\": {}, \"copies\": {}, \"shared_tmp\": {}, \"network_off\": {}}}",
+                r.index + 1,
+                r.exit.passed(),
+                json_escape(&r.exit.describe()),
+                r.millis,
+                s.seed,
+                json_escape(&s.order),
+                json_escape(&s.tz),
+                json_escape(&s.locale),
+                s.faketime.as_deref().map_or("null".into(), json_escape),
+                s.cpu_load,
+                s.copies,
+                s.shared_tmp,
+                s.network_off
+            );
+            o.push_str(if ri + 1 < arm.runs.len() { ",\n" } else { "\n" });
+        }
+        o.push_str("    ]}");
+        o.push_str(if ai + 1 < result.arms.len() {
+            ",\n"
+        } else {
+            "\n"
+        });
+    }
+    o.push_str("  ]\n}\n");
+    o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_strings_are_escaped() {
+        assert_eq!(json_escape("a\"b\\c\nd\u{1}"), "\"a\\\"b\\\\c\\nd\\u0001\"");
+        assert_eq!(json_escape("{seed}"), "\"{seed}\"");
+    }
+
+    #[test]
+    fn p_values_are_printed_readably() {
+        assert_eq!(fmt_p(0.00001), "<0.0001");
+        assert_eq!(fmt_p(1.0), "1");
+        assert_eq!(fmt_p(0.01234), "0.0123");
+    }
+
+    #[test]
+    fn long_lines_are_cut() {
+        assert_eq!(truncate("abcdef", 3), "abc...");
+        assert_eq!(truncate("abc", 3), "abc");
+    }
+}

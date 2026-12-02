@@ -162,13 +162,22 @@ pub fn run(spec: &RunSpec) -> Outcome {
     }
 }
 
-/// The last `max_lines` lines of a log file, for the report.
+/// The last `max_lines` lines of a log file, for the report. A Rust stack
+/// backtrace and the note about enabling one are cut first, so the excerpt
+/// shows the panic message rather than stack frames.
 pub fn tail(path: &Path, max_lines: usize) -> String {
     let Ok(bytes) = std::fs::read(path) else {
         return String::new();
     };
     let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .take_while(|l| l.trim() != "stack backtrace:")
+        .filter(|l| {
+            !l.starts_with("note: run with `RUST_BACKTRACE=")
+                && !l.starts_with("note: Some details are omitted")
+        })
+        .collect();
     let from = lines.len().saturating_sub(max_lines);
     lines[from..].join("\n")
 }
@@ -281,6 +290,21 @@ mod tests {
     }
 
     #[test]
+    fn tail_skips_a_rust_backtrace() {
+        let d = scratch("backtrace");
+        let log = d.join("log");
+        std::fs::write(
+            &log,
+            "thread 'main' panicked at src/main.rs:3:5:\nboom\nstack backtrace:\n   0: frame\n   1: frame\n",
+        )
+        .unwrap();
+        assert_eq!(
+            tail(&log, 3),
+            "thread 'main' panicked at src/main.rs:3:5:\nboom"
+        );
+    }
+
+    #[test]
     fn timeout_kills_the_whole_group() {
         let d = scratch("timeout");
         let marker = d.join("survived");
@@ -297,7 +321,10 @@ mod tests {
     #[test]
     fn environment_is_applied() {
         let d = scratch("env");
-        let mut s = spec(&["sh", "-c", "test \"$FC_X\" = yes && test -z \"$HOME\""], &d);
+        let mut s = spec(
+            &["sh", "-c", "test \"$FC_X\" = yes && test -z \"$HOME\""],
+            &d,
+        );
         s.set_env.push(("FC_X".into(), "yes".into()));
         s.remove_env.push("HOME".into());
         assert_eq!(run(&s).exit, Exit::Code(0));

@@ -1,46 +1,401 @@
+mod factors;
+mod report;
 mod runner;
 mod stats;
+mod trial;
+mod verdict;
 
-use std::path::PathBuf;
-use std::time::Duration;
+use factors::{Capabilities, Factor};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(sep) = args.iter().position(|a| a == "--") else {
-        eprintln!("usage: flake-court trial [--runs N] -- <command>");
-        std::process::exit(2);
+const USAGE: &str = "\
+flake-court: put a flaky test on trial
+
+USAGE:
+  flake-court trial [OPTIONS] -- <command that runs one test>
+  flake-court probe [OPTIONS] [-- <command>]
+  flake-court --help | --version
+
+The command passes when it exits 0. It may contain {seed} and {order}, which
+are filled per run (baseline: seed fixed, order \"forward\").
+
+OPTIONS:
+  --runs N            runs per arm (default 30)
+  --factors a,b,...   only these factors (default: every available one)
+  --skip a,b,...      leave these factors out
+  --no-combined       no arm with every factor at once
+  --alpha X           family-wide significance level (default 0.05)
+  --timeout SECS      per-run time limit, counted as a failure (default 60)
+  --trial-seed N      seed for the factor values, to repeat a trial exactly
+  --baseline-seed N   the fixed seed of the baseline arm (default 1)
+  --seed-env NAME     also pass the seed in this environment variable
+  --copies N          copies running at once for the parallel factor (default 4)
+  --faketime-lib PATH a libfaketime-compatible library for the clock factor
+  --cache-dir PATH    where compiled locales are kept
+  --json PATH         write every run and verdict as JSON
+  --keep              keep the per-run directories and logs
+  --quiet             no progress line
+
+FACTORS: seed, order, tz, locale, clock, cpu, parallel, tmp, network
+";
+
+#[derive(Debug)]
+struct Cli {
+    command: String,
+    argv: Vec<String>,
+    runs: u64,
+    only: Option<Vec<Factor>>,
+    skip: Vec<Factor>,
+    combined: bool,
+    alpha: f64,
+    timeout: Duration,
+    trial_seed: Option<u64>,
+    baseline_seed: u64,
+    seed_env: Option<String>,
+    copies: u32,
+    faketime_lib: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
+    json: Option<PathBuf>,
+    keep: bool,
+    quiet: bool,
+}
+
+fn parse_factors(s: &str) -> Result<Vec<Factor>, String> {
+    s.split(',')
+        .filter(|x| !x.is_empty())
+        .map(|x| Factor::parse(x.trim()).ok_or_else(|| format!("unknown factor {x:?}")))
+        .collect()
+}
+
+fn parse_cli(args: &[String]) -> Result<Cli, String> {
+    let mut it = args.iter();
+    let command = it.next().cloned().ok_or("no command given")?;
+    let mut cli = Cli {
+        command,
+        argv: Vec::new(),
+        runs: 30,
+        only: None,
+        skip: Vec::new(),
+        combined: true,
+        alpha: 0.05,
+        timeout: Duration::from_secs(60),
+        trial_seed: None,
+        baseline_seed: 1,
+        seed_env: None,
+        copies: 4,
+        faketime_lib: None,
+        cache_dir: None,
+        json: None,
+        keep: false,
+        quiet: false,
     };
-    let mut runs: u64 = 30;
-    let mut i = 1;
-    while i < sep {
-        if args[i] == "--runs" {
-            runs = args[i + 1].parse().expect("--runs takes a number");
-            i += 1;
-        }
-        i += 1;
+    fn value<'a>(it: &mut std::slice::Iter<'a, String>, flag: &str) -> Result<&'a str, String> {
+        it.next()
+            .map(String::as_str)
+            .ok_or_else(|| format!("{flag} needs a value"))
     }
-    let argv = args[sep + 1..].to_vec();
-    let dir = std::env::temp_dir().join(format!("flake-court-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("scratch directory");
-    let mut failed = 0;
-    for r in 0..runs {
-        let spec = runner::RunSpec {
-            argv: argv.clone(),
-            set_env: vec![],
-            remove_env: vec![],
-            timeout: Duration::from_secs(60),
-            log: dir.join(format!("run-{r}.log")),
-            isolate_network: false,
-        };
-        if !runner::run(&spec).exit.passed() {
-            failed += 1;
+    fn num<T: std::str::FromStr>(s: &str, flag: &str) -> Result<T, String> {
+        s.parse()
+            .map_err(|_| format!("{flag}: not a valid number: {s:?}"))
+    }
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--" => {
+                cli.argv = it.by_ref().cloned().collect();
+                break;
+            }
+            "--runs" => cli.runs = num(value(&mut it, a)?, a)?,
+            "--factors" => cli.only = Some(parse_factors(value(&mut it, a)?)?),
+            "--skip" => cli.skip = parse_factors(value(&mut it, a)?)?,
+            "--no-combined" => cli.combined = false,
+            "--alpha" => cli.alpha = num(value(&mut it, a)?, a)?,
+            "--timeout" => cli.timeout = Duration::from_secs_f64(num(value(&mut it, a)?, a)?),
+            "--trial-seed" => cli.trial_seed = Some(num(value(&mut it, a)?, a)?),
+            "--baseline-seed" => cli.baseline_seed = num(value(&mut it, a)?, a)?,
+            "--seed-env" => cli.seed_env = Some(value(&mut it, a)?.to_string()),
+            "--copies" => cli.copies = num(value(&mut it, a)?, a)?,
+            "--faketime-lib" => cli.faketime_lib = Some(PathBuf::from(value(&mut it, a)?)),
+            "--cache-dir" => cli.cache_dir = Some(PathBuf::from(value(&mut it, a)?)),
+            "--json" => cli.json = Some(PathBuf::from(value(&mut it, a)?)),
+            "--keep" => cli.keep = true,
+            "--quiet" => cli.quiet = true,
+            other => return Err(format!("unknown option {other:?}")),
         }
     }
-    let (lo, hi) = stats::clopper_pearson(failed, runs, 0.95);
-    println!(
-        "{failed}/{runs} runs failed; failure rate {:.1}% to {:.1}% (95%, exact)",
-        lo * 100.0,
-        hi * 100.0
-    );
-    let _ = std::fs::remove_dir_all(PathBuf::from(&dir));
+    if cli.runs < 1 {
+        return Err("--runs must be at least 1".into());
+    }
+    if !(cli.alpha > 0.0 && cli.alpha < 1.0) {
+        return Err("--alpha must be between 0 and 1".into());
+    }
+    if cli.copies < 2 {
+        return Err("--copies must be at least 2".into());
+    }
+    if cli.timeout.is_zero() {
+        return Err("--timeout must be positive".into());
+    }
+    Ok(cli)
+}
+
+fn default_cache_dir() -> PathBuf {
+    if let Some(x) = std::env::var_os("XDG_CACHE_HOME").filter(|x| !x.is_empty()) {
+        return PathBuf::from(x).join("flake-court");
+    }
+    if let Some(h) = std::env::var_os("HOME").filter(|x| !x.is_empty()) {
+        return PathBuf::from(h).join(".cache").join("flake-court");
+    }
+    std::env::temp_dir().join("flake-court-cache")
+}
+
+/// Check that a run in a new network namespace starts, sees only loopback, and
+/// can use loopback.
+fn probe_network(work: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let spec = runner::RunSpec {
+        argv: vec![exe.display().to_string(), "__netprobe".into()],
+        set_env: vec![],
+        remove_env: vec![],
+        timeout: Duration::from_secs(10),
+        log: work.join("netprobe.log"),
+        isolate_network: true,
+    };
+    let out = runner::run(&spec);
+    if out.exit.passed() {
+        Ok(())
+    } else {
+        let why = runner::tail(&spec.log, 1);
+        Err(format!(
+            "could not cut the network without privileges ({}{})",
+            out.exit.describe(),
+            if why.is_empty() {
+                String::new()
+            } else {
+                format!(": {why}")
+            }
+        ))
+    }
+}
+
+/// Runs inside the namespace: only `lo` may exist, and it must work.
+fn netprobe() -> ExitCode {
+    let dev = std::fs::read_to_string("/proc/net/dev").unwrap_or_default();
+    let names: Vec<&str> = dev
+        .lines()
+        .skip(2)
+        .filter_map(|l| l.split(':').next())
+        .map(str::trim)
+        .collect();
+    if names != ["lo"] {
+        eprintln!("interfaces in the namespace: {names:?}");
+        return ExitCode::from(1);
+    }
+    if let Err(e) = std::net::TcpListener::bind("127.0.0.1:0") {
+        eprintln!("loopback unusable: {e}");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}
+
+fn capabilities(cli: &Cli, work: &Path) -> Capabilities {
+    let cache = cli.cache_dir.clone().unwrap_or_else(default_cache_dir);
+    Capabilities {
+        seed: factors::seed_capability(&cli.argv, cli.seed_env.as_deref()),
+        order: factors::order_capability(&cli.argv),
+        locale: factors::find_locales(&cache),
+        clock: factors::find_faketime(cli.faketime_lib.as_deref()),
+        network: probe_network(work),
+    }
+}
+
+fn chosen_factors(cli: &Cli, caps: &Capabilities) -> Vec<Factor> {
+    factors::ALL
+        .into_iter()
+        .filter(|f| cli.only.as_ref().is_none_or(|o| o.contains(f)))
+        .filter(|f| !cli.skip.contains(f))
+        .filter(|f| caps.availability(*f).is_ok())
+        .collect()
+}
+
+fn print_probe(caps: &Capabilities) {
+    println!("Factors on this machine:");
+    for f in factors::ALL {
+        match caps.availability(f) {
+            Ok(()) => {
+                let extra = match f {
+                    Factor::Locale => caps.locale.as_ref().map_or(String::new(), |l| {
+                        format!(
+                            " ({}{})",
+                            l.names.join(", "),
+                            if l.locpath.is_some() {
+                                ", compiled with localedef"
+                            } else {
+                                ""
+                            }
+                        )
+                    }),
+                    Factor::Clock => caps
+                        .clock
+                        .as_ref()
+                        .map_or(String::new(), |p| format!(" ({})", p.display())),
+                    _ => String::new(),
+                };
+                println!("  {:<9} yes{}: {}", f.name(), extra, f.change());
+            }
+            Err(why) => println!("  {:<9} no: {}", f.name(), why),
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("__netprobe") => return netprobe(),
+        Some("--help") | Some("-h") | Some("help") | None => {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Some("--version") | Some("-V") => {
+            println!("flake-court {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
+    let cli = match parse_cli(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("flake-court: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let work = std::env::temp_dir().join(format!("flake-court-{}-{stamp}", std::process::id()));
+    if let Err(e) = std::fs::create_dir_all(&work) {
+        eprintln!("flake-court: cannot create {}: {e}", work.display());
+        return ExitCode::from(1);
+    }
+    let code = match cli.command.as_str() {
+        "probe" => {
+            print_probe(&capabilities(&cli, &work));
+            ExitCode::SUCCESS
+        }
+        "trial" => run_trial(&cli, &work),
+        other => {
+            eprintln!("flake-court: unknown command {other:?}\n\n{USAGE}");
+            ExitCode::from(2)
+        }
+    };
+    if cli.keep {
+        eprintln!("flake-court: run directories kept in {}", work.display());
+    } else {
+        let _ = std::fs::remove_dir_all(&work);
+    }
+    code
+}
+
+fn run_trial(cli: &Cli, work: &Path) -> ExitCode {
+    if cli.argv.is_empty() {
+        eprintln!("flake-court: give the test command after --\n\n{USAGE}");
+        return ExitCode::from(2);
+    }
+    let caps = capabilities(cli, work);
+    let chosen = chosen_factors(cli, &caps);
+    let trial_seed = cli.trial_seed.unwrap_or_else(|| {
+        let mut s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64);
+        factors::splitmix64(&mut s) % 1_000_000
+    });
+    let progress = !cli.quiet && unsafe { libc::isatty(2) } == 1;
+    let cfg = trial::Config {
+        argv: cli.argv.clone(),
+        runs: cli.runs,
+        factors: chosen.clone(),
+        timeout: cli.timeout,
+        trial_seed,
+        baseline_seed: cli.baseline_seed,
+        seed_env: cli.seed_env.clone(),
+        copies: cli.copies,
+        stagger: Duration::from_millis(50),
+        hogs_per_core: 4,
+        work_dir: work.to_path_buf(),
+        progress,
+    };
+    let arms = trial::plan_arms(&chosen, cli.combined);
+    let result = trial::run_trial(&cfg, &caps, &arms);
+    let judgement = report::judge_trial(&cfg, &caps, &result, cli.alpha);
+    print!("{}", report::render_text(&cfg, &judgement, &result));
+    if let Some(path) = &cli.json {
+        let json = report::render_json(&cfg, &judgement, &result);
+        if let Err(e) = std::fs::write(path, json) {
+            eprintln!("flake-court: cannot write {}: {e}", path.display());
+            return ExitCode::from(1);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_a_full_command_line() {
+        let cli = parse_cli(&args(&[
+            "trial",
+            "--runs",
+            "12",
+            "--factors",
+            "seed,tz",
+            "--skip",
+            "tz",
+            "--alpha",
+            "0.01",
+            "--timeout",
+            "2.5",
+            "--trial-seed",
+            "7",
+            "--seed-env",
+            "PYTHONHASHSEED",
+            "--json",
+            "out.json",
+            "--",
+            "python3",
+            "t.py",
+            "{seed}",
+        ]))
+        .unwrap();
+        assert_eq!(cli.runs, 12);
+        assert_eq!(cli.only, Some(vec![Factor::Seed, Factor::Tz]));
+        assert_eq!(cli.skip, vec![Factor::Tz]);
+        assert_eq!(cli.alpha, 0.01);
+        assert_eq!(cli.timeout, Duration::from_millis(2500));
+        assert_eq!(cli.trial_seed, Some(7));
+        assert_eq!(cli.seed_env.as_deref(), Some("PYTHONHASHSEED"));
+        assert_eq!(cli.argv, args(&["python3", "t.py", "{seed}"]));
+    }
+
+    #[test]
+    fn arguments_after_the_separator_are_left_alone() {
+        let cli = parse_cli(&args(&["trial", "--", "t", "--runs", "x"])).unwrap();
+        assert_eq!(cli.runs, 30);
+        assert_eq!(cli.argv, args(&["t", "--runs", "x"]));
+    }
+
+    #[test]
+    fn bad_input_is_refused() {
+        assert!(parse_cli(&args(&["trial", "--runs", "x"])).is_err());
+        assert!(parse_cli(&args(&["trial", "--runs", "0"])).is_err());
+        assert!(parse_cli(&args(&["trial", "--alpha", "2"])).is_err());
+        assert!(parse_cli(&args(&["trial", "--factors", "weather"])).is_err());
+        assert!(parse_cli(&args(&["trial", "--copies", "1"])).is_err());
+        assert!(parse_cli(&args(&["trial", "--frobnicate"])).is_err());
+    }
 }
