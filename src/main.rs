@@ -141,6 +141,11 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     if !(cli.alpha > 0.0 && cli.alpha < 1.0) {
         return Err("--alpha must be between 0 and 1".into());
     }
+    if let Some(only) = &cli.only {
+        if only.iter().all(|f| cli.skip.contains(f)) {
+            return Err("--factors and --skip leave no factor left to try".into());
+        }
+    }
     if cli.copies < 2 {
         return Err("--copies must be at least 2".into());
     }
@@ -429,6 +434,13 @@ mod tests {
         assert!(parse_cli(&args(&["trial", "--factors", "weather"])).is_err());
         assert!(parse_cli(&args(&["trial", "--copies", "1"])).is_err());
         assert!(parse_cli(&args(&["trial", "--frobnicate"])).is_err());
+    }
+
+    #[test]
+    fn skipping_every_chosen_factor_is_refused() {
+        let e = parse_cli(&args(&["trial", "--factors", "tz", "--skip", "tz"])).unwrap_err();
+        assert!(e.contains("no factor left to try"), "{e}");
+        assert!(parse_cli(&args(&["trial", "--factors", "tz,seed", "--skip", "tz"])).is_ok());
     }
 
     #[test]

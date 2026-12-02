@@ -368,6 +368,13 @@ pub fn summary(j: &Judgement) -> String {
     if j.stopped_early {
         return "VERDICT: no trial. Fix the test so that it can pass, then try again.".into();
     }
+    let tried = j
+        .rows
+        .iter()
+        .any(|r| !matches!(r.verdict, Verdict::NotTried(_)));
+    if !tried {
+        return "VERDICT: no factor was tried, so nothing was compared with the baseline; see NOT TRIED above for why.".into();
+    }
     let single_with = |v: Verdict| -> Vec<&str> {
         j.rows
             .iter()
@@ -602,6 +609,14 @@ mod tests {
             summary(&j),
             "VERDICT: guilty: tz. The test also fails less with: order."
         );
+    }
+
+    #[test]
+    fn a_trial_with_no_factor_tried_does_not_claim_an_acquittal() {
+        let why = Verdict::NotTried("not available here".into());
+        let j = judgement(&[("clock", why.clone()), ("network", why)], 0);
+        let s = summary(&j);
+        assert!(s.starts_with("VERDICT: no factor was tried"), "{s}");
     }
 
     #[test]
