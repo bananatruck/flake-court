@@ -360,8 +360,17 @@ pub fn render_text(cfg: &Config, j: &Judgement, result: &TrialResult) -> String 
         .iter()
         .any(|r| r.name == "all at once" && !r.verdict.is_significant());
     if single_guilty && combined_quiet {
+        let convicted = j
+            .rows
+            .iter()
+            .any(|r| r.name != "all at once" && r.verdict == Verdict::Guilty);
+        let which = if convicted {
+            "the guilty factor"
+        } else {
+            "the factor that makes the test pass"
+        };
         notes.push((
-            "the guilty factor did not show with every factor at once. Factors can cancel each other: for example, in its own network namespace each copy gets its own ports.".into(),
+            format!("{which} did not show with every factor at once. Factors can cancel each other: for example, in its own network namespace each copy gets its own ports."),
             vec!["all at once"],
         ));
     }
@@ -692,6 +701,36 @@ mod tests {
         assert_eq!(
             significance_line(&two),
             "Significance: 0.05 / 2 comparisons = 0.0250 (Bonferroni), two-sided Fisher exact test"
+        );
+    }
+
+    #[test]
+    fn the_cancelling_note_does_not_call_a_passing_factor_guilty() {
+        let cfg = crate::trial::Config {
+            argv: vec!["t".into()],
+            runs: 30,
+            factors: vec![Factor::Seed, Factor::Tz],
+            timeout: std::time::Duration::from_secs(1),
+            trial_seed: 1,
+            baseline_seed: 1,
+            seed_env: None,
+            copies: 4,
+            stagger: std::time::Duration::from_millis(1),
+            hogs_per_core: 1,
+            work_dir: std::env::temp_dir(),
+            progress: false,
+        };
+        let result = TrialResult {
+            arms: vec![],
+            stopped_early: false,
+        };
+        let quiet = Verdict::NotGuilty { floor: None };
+        let j = judgement(&[("seed", Verdict::FailsLess), ("all at once", quiet)], 30);
+        let text = render_text(&cfg, &j, &result);
+        assert!(!text.contains("the guilty factor"), "{text}");
+        assert!(
+            text.contains("all at once: the factor that makes the test pass did not show"),
+            "{text}"
         );
     }
 
