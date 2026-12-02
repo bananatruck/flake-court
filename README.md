@@ -68,6 +68,7 @@ A factor that is not available is reported as NOT TRIED with the reason, never a
 - NOT ENOUGH RUNS TO TELL means either that no outcome of this many runs could have been significant, or that the rates differ within chance; in that case the notes estimate how many runs per arm would settle it if the rates held.
 - The baseline alone answers "is it flaky with nothing changed": its failure count comes with an exact (Clopper-Pearson) 95% interval.
 - If the first 10 runs of every arm fail, the test is broken rather than flaky, and the trial stops with the first failure's output.
+- A command that cannot be started (not found, not executable) is an error, not a failed run: the trial stops at once with exit status 1 and gives no verdict.
 - Under each guilty factor the report shows which values failed (seeds, time zones, locales, fake start times) and the end of the first failing run's output.
 - `--trial-seed N` repeats a trial with exactly the same factor values; `--json PATH` writes every run with its settings, exit status and duration.
 

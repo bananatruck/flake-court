@@ -49,6 +49,7 @@ The baseline also fixes `TZ=UTC`, `LC_ALL=C`, `LANG=C` and a fresh `TMPDIR`, so 
 - Repetition: if the baseline arm fails at all, the test is flaky with nothing varied; the report gives the failure count and an exact (Clopper-Pearson) 95% interval for the failure rate.
 - If the first 10 runs of every arm all fail, the test is broken, not flaky, and the trial stops early with the first failure's output.
   If some arm passes while the baseline fails, the trial goes on: the factor that makes the test pass is the finding (FAILS LESS WITH IT).
+- A run whose command could not be started is not evidence: the trial stops with an error naming the arm and run, and no verdict is given.
 
 ## Out of scope
 

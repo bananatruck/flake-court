@@ -330,7 +330,13 @@ fn run_trial(cli: &Cli, work: &Path) -> ExitCode {
         progress,
     };
     let arms = trial::plan_arms(&chosen, cli.combined);
-    let result = trial::run_trial(&cfg, &caps, &arms);
+    let result = match trial::run_trial(&cfg, &caps, &arms) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("flake-court: {e}");
+            return ExitCode::from(1);
+        }
+    };
     let judgement = report::judge_trial(&cfg, &caps, &result, cli.alpha);
     print!("{}", report::render_text(&cfg, &judgement, &result));
     if let Some(path) = &cli.json {

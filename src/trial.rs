@@ -246,14 +246,15 @@ fn fresh_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)
 }
 
-/// Run one observed copy (plus siblings for the parallel factor).
+/// Run one observed copy (plus siblings for the parallel factor). Err when the
+/// observed copy or a sibling could not be started: such a run is not evidence.
 fn run_one(
     cfg: &Config,
     caps: &Capabilities,
     s: &Settings,
     arm_dir: &Path,
     index: u64,
-) -> (Exit, u128, PathBuf) {
+) -> Result<(Exit, u128, PathBuf), String> {
     let run_dir = arm_dir.join(format!("run-{index}"));
     let _ = fresh_dir(&run_dir);
     let tmpdir = if s.shared_tmp {
@@ -279,8 +280,14 @@ fn run_one(
             &sib_tmp,
             run_dir.join(format!("copy-{c}.log")),
         );
-        if let Ok(r) = runner::start(&spec) {
-            siblings.push(r);
+        match runner::start(&spec) {
+            Ok(r) => siblings.push(r),
+            Err(o) => {
+                for sib in siblings {
+                    sib.kill();
+                }
+                return Err(format!("parallel copy {c}: {}", o.exit.describe()));
+            }
         }
     }
     if !siblings.is_empty() {
@@ -291,10 +298,15 @@ fn run_one(
     for sib in siblings {
         let _ = sib.wait();
     }
-    (outcome.exit, outcome.duration.as_millis(), log)
+    if let Exit::SpawnError(_) = outcome.exit {
+        return Err(outcome.exit.describe());
+    }
+    Ok((outcome.exit, outcome.duration.as_millis(), log))
 }
 
-pub fn run_trial(cfg: &Config, caps: &Capabilities, arms: &[Arm]) -> TrialResult {
+/// Run every arm, interleaved. Err when a run could not be started, naming the
+/// arm and run: a command that never ran is not a failure of the test.
+pub fn run_trial(cfg: &Config, caps: &Capabilities, arms: &[Arm]) -> Result<TrialResult, String> {
     let mut results: Vec<ArmResult> = arms
         .iter()
         .map(|a| ArmResult {
@@ -311,7 +323,16 @@ pub fn run_trial(cfg: &Config, caps: &Capabilities, arms: &[Arm]) -> TrialResult
             let s = settings_for(cfg, caps, arm, ai, index);
             let arm_dir = cfg.work_dir.join(format!("arm-{ai}"));
             let _ = std::fs::create_dir_all(&arm_dir);
-            let (exit, millis, log) = run_one(cfg, caps, &s, &arm_dir, index);
+            let (exit, millis, log) = run_one(cfg, caps, &s, &arm_dir, index).map_err(|why| {
+                if cfg.progress {
+                    eprintln!();
+                }
+                format!(
+                    "could not start the test command ({} arm, run {}): {why}",
+                    arm.name,
+                    index + 1
+                )
+            })?;
             results[ai].runs.push(RunRecord {
                 index,
                 settings: s,
@@ -332,10 +353,10 @@ pub fn run_trial(cfg: &Config, caps: &Capabilities, arms: &[Arm]) -> TrialResult
     if cfg.progress {
         eprintln!();
     }
-    TrialResult {
+    Ok(TrialResult {
         arms: results,
         stopped_early,
-    }
+    })
 }
 
 #[cfg(test)]

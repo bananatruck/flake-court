@@ -90,6 +90,14 @@ impl Running {
     }
 }
 
+impl Running {
+    /// Stop the copy at once: kill its process group and reap it.
+    pub fn kill(mut self) {
+        kill_group(self.pgid);
+        let _ = self.child.wait();
+    }
+}
+
 fn kill_group(pgid: i32) {
     if pgid > 0 {
         // SAFETY: kill(2) with a negative pid signals a process group we created.

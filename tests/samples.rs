@@ -163,14 +163,37 @@ fn a_broken_test_stops_the_trial() {
 }
 
 #[test]
-fn a_missing_program_is_reported_as_broken() {
-    let t = trial(
-        "missing",
-        &["--runs", "10", "--factors", "tz"],
-        &["/nonexistent/flake-court-sample"],
+fn a_command_that_cannot_start_is_an_error_not_evidence() {
+    // A run that never started says nothing about the test, so it must not be
+    // counted as a failure: the trial stops with an error and exit status 1.
+    let dir = scratch("missing");
+    let json = dir.join("report.json");
+    let out = Command::new(exe())
+        .args([
+            "trial",
+            "--quiet",
+            "--runs",
+            "10",
+            "--factors",
+            "tz",
+            "--json",
+        ])
+        .arg(&json)
+        .args(["--", "/nonexistent/flake-court-sample"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("could not start the test command (baseline arm, run 1)"),
+        "{err}"
     );
-    assert!(t.text.contains("STOPPED"), "{}", t.text);
-    assert!(t.text.contains("could not start"), "{}", t.text);
+    assert!(err.contains("No such file or directory"), "{err}");
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("VERDICT"),
+        "no verdict may be given"
+    );
+    assert!(!json.exists(), "no evidence file may be written");
 }
 
 #[test]
