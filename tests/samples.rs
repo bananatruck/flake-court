@@ -92,6 +92,17 @@ fn port_sample_convicts_parallel_copies() {
         &[&example("port_clash")],
     );
     t.assert_only_guilty("parallel");
+    // With every factor at once, each copy sits in its own network namespace
+    // and so has its own ports: the combined arm should not fail, and the
+    // report should say why that does not contradict the verdict.
+    if t.verdict("network") != "NOT TRIED" {
+        assert_eq!(t.verdict("all at once"), "NOT GUILTY", "{}", t.text);
+        assert!(
+            t.text.contains("Factors can cancel each other"),
+            "{}",
+            t.text
+        );
+    }
 }
 
 #[test]

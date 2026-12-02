@@ -162,8 +162,8 @@ pub fn run(spec: &RunSpec) -> Outcome {
     }
 }
 
-/// The last `max_lines` lines of a log file, for the report. A Rust stack
-/// backtrace and the note about enabling one are cut first, so the excerpt
+/// The last `max_lines` non-blank lines of a log file, for the report. A Rust
+/// stack backtrace and the note about enabling one are cut first, so the excerpt
 /// shows the panic message rather than stack frames.
 pub fn tail(path: &Path, max_lines: usize) -> String {
     let Ok(bytes) = std::fs::read(path) else {
@@ -173,6 +173,7 @@ pub fn tail(path: &Path, max_lines: usize) -> String {
     let lines: Vec<&str> = text
         .lines()
         .take_while(|l| l.trim() != "stack backtrace:")
+        .filter(|l| !l.trim().is_empty())
         .filter(|l| {
             !l.starts_with("note: run with `RUST_BACKTRACE=")
                 && !l.starts_with("note: Some details are omitted")
@@ -295,7 +296,7 @@ mod tests {
         let log = d.join("log");
         std::fs::write(
             &log,
-            "thread 'main' panicked at src/main.rs:3:5:\nboom\nstack backtrace:\n   0: frame\n   1: frame\n",
+            "\nthread 'main' panicked at src/main.rs:3:5:\nboom\n\nstack backtrace:\n   0: frame\n   1: frame\n",
         )
         .unwrap();
         assert_eq!(

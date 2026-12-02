@@ -338,6 +338,16 @@ pub fn render_text(cfg: &Config, j: &Judgement, result: &TrialResult) -> String 
             None => notes.push((note, vec![&r.name])),
         }
     }
+    let combined_quiet = j
+        .rows
+        .iter()
+        .any(|r| r.name == "all at once" && !r.verdict.is_significant());
+    if single_guilty && combined_quiet {
+        notes.push((
+            "the guilty factor did not show with every factor at once. Factors can cancel each other: for example, in its own network namespace each copy gets its own ports.".into(),
+            vec!["all at once"],
+        ));
+    }
     if !notes.is_empty() {
         let _ = writeln!(o);
         let _ = writeln!(o, "NOTES");

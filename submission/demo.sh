@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# The demo shown in the video: build, then put three sample tests on trial.
+# Every command is echoed before it runs; nothing is typed by hand.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+show() {
+  printf '$ %s\n' "$*"
+  "$@"
+  printf '\n'
+}
+
+show cargo build --release --quiet --bins --examples
+show ./target/release/flake-court probe -- python3 samples/python/seed_dependent.py '{seed}'
+show ./target/release/flake-court trial --quiet --trial-seed 42 --json seed-trial.json -- python3 samples/python/seed_dependent.py '{seed}'
+show ./target/release/flake-court trial --quiet --trial-seed 42 -- bash samples/shell/locale_decimal.sh
+show ./target/release/flake-court trial --quiet --trial-seed 42 --runs 15 -- ./target/release/examples/port_clash
+show python3 -I submission/show-evidence.py seed-trial.json seed 3
+rm -f seed-trial.json

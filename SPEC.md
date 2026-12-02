@@ -28,7 +28,7 @@ The test can be in any language: Flake Court only needs a shell command that run
 | seed | `{seed}` = fixed value (default 1) | a new seed per run from the trial seed | the command contains `{seed}` or `--seed-env NAME` is given |
 | order | `{order}` = `forward` | `{order}` = `reverse` | the command contains `{order}` |
 | tz | `TZ=UTC` | POSIX TZ strings at +14:00, -03:30, +05:45, -11:00 (no zone database needed) | always |
-| locale | `LC_ALL=C` | installed non-C locales, or de_DE.UTF-8 and tr_TR.UTF-8 compiled with `localedef` into a cache directory and selected with `LOCPATH` | a non-C locale is installed or can be compiled without privileges |
+| locale | `LC_ALL=C` | de_DE.UTF-8 and tr_TR.UTF-8 (installed, or compiled with `localedef` into a cache directory and selected with `LOCPATH`), plus installed locales up to three | a non-C locale is installed or can be compiled without privileges |
 | clock | real time | `LD_PRELOAD` of a libfaketime-compatible library with `FAKETIME` set to month ends, a leap day, a year end and the 2038 edge | a libfaketime library is found in the usual paths or given with `--faketime-lib` |
 | cpu | no extra load | busy threads (4 per core) running while the test runs | always |
 | parallel | one copy | other copies of the same command already running when the observed run starts | always |
@@ -43,11 +43,12 @@ The baseline also fixes `TZ=UTC`, `LC_ALL=C`, `LANG=C` and a fresh `TMPDIR`, so 
 - The significance level is `--alpha` (default 0.05) divided by the number of comparisons (Bonferroni), so trying more factors does not make a false conviction more likely.
 - GUILTY: significant, and the test fails more often with the factor.
 - FAILS LESS WITH IT: significant, and the test fails less often with the factor.
-- NOT GUILTY: not significant, and the arms were large enough to convict; the report states the smallest failure count with the factor that would have convicted.
-- NOT ENOUGH RUNS TO TELL: even the most lopsided possible result with these arm sizes could not reach the significance level.
-- NOT TRIED: the factor is not available here, with the reason.
+- NOT GUILTY: not significant, the failure rates are equal (or differ by less than 5000 runs per arm could settle), and the arms were large enough to convict; the report states the smallest failure count with the factor that would have convicted.
+- NOT ENOUGH RUNS TO TELL: either even the most lopsided possible result with these arm sizes could not reach the significance level, or the rates differ but within chance; in the second case the report estimates the runs per arm that would settle it if the rates held.
+- NOT TRIED: the factor is not available here, or was left out, with the reason.
 - Repetition: if the baseline arm fails at all, the test is flaky with nothing varied; the report gives the failure count and an exact (Clopper-Pearson) 95% interval for the failure rate.
-- If the baseline fails every run, the test is broken, not flaky, and the trial stops early.
+- If the first 10 runs of every arm all fail, the test is broken, not flaky, and the trial stops early with the first failure's output.
+  If some arm passes while the baseline fails, the trial goes on: the factor that makes the test pass is the finding (FAILS LESS WITH IT).
 
 ## Out of scope
 
@@ -63,6 +64,7 @@ The baseline also fixes `TZ=UTC`, `LC_ALL=C`, `LANG=C` and a fresh `TMPDIR`, so 
 - Unit tests for verdict rules on constructed arm counts, including every verdict kind.
 - Unit tests for placeholder filling, argument parsing and JSON escaping.
 - Integration tests run the built binary on each sample test and check that the trial convicts the planted factor and acquits the others.
+- The deadline sample runs in its own test binary, so other tests do not load the machine while it measures contention.
 - The clock factor is tested with a minimal fake-clock library compiled from `tests/fixtures/fake_clock.c` when a C compiler is present, since libfaketime is not installed on the build machine.
 - CI runs `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` and `cargo build --release`.
 
@@ -74,7 +76,7 @@ Each sample is flaky for one known reason.
 |---|---|---|
 | `samples/python/seed_dependent.py` | Python 3 | fails for about half of all random seeds |
 | `samples/python/order_dependent.py` | Python 3 | the second test relies on state the first test leaves behind |
-| `samples/python/tz_today.py` | Python 3 | compares the local date with the UTC date |
+| `samples/python/tz_snapshot.py` | Python 3 | compares a rendered local time with a snapshot recorded in UTC |
 | `samples/shell/locale_decimal.sh` | shell | expects `printf` to write a decimal point |
 | `samples/shell/tmp_leftover.sh` | shell | refuses to start when a previous run left a lock file in `TMPDIR` |
 | `examples/port_clash.rs` | Rust | binds a fixed local port |
