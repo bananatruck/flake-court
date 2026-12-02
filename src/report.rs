@@ -119,8 +119,10 @@ fn pct(x: f64) -> String {
 }
 
 /// For a guilty factor: which values failed, so the report shows the cause and
-/// not only the count.
-fn evidence(f: Option<Factor>, arm: &ArmResult) -> Vec<String> {
+/// not only the count. For a factor that makes the test pass (`passes_against`
+/// is the baseline arm), the values that passed and the baseline's own failure,
+/// which is the failure to explain.
+fn evidence(f: Option<Factor>, arm: &ArmResult, passes_against: Option<&ArmResult>) -> Vec<String> {
     let mut out = Vec::new();
     let tally = |key: &dyn Fn(&crate::trial::RunRecord) -> String| {
         let mut keys: Vec<(String, u64, u64)> = Vec::new();
@@ -142,10 +144,11 @@ fn evidence(f: Option<Factor>, arm: &ArmResult) -> Vec<String> {
     };
     match f {
         Some(Factor::Seed) => {
+            let wanted = passes_against.is_some();
             let failing: Vec<String> = arm
                 .runs
                 .iter()
-                .filter(|r| !r.exit.passed())
+                .filter(|r| r.exit.passed() == wanted)
                 .map(|r| r.settings.seed.to_string())
                 .collect();
             let shown: Vec<&str> = failing.iter().take(6).map(String::as_str).collect();
@@ -154,7 +157,8 @@ fn evidence(f: Option<Factor>, arm: &ArmResult) -> Vec<String> {
             } else {
                 String::new()
             };
-            out.push(format!("failing seeds: {}{more}", shown.join(", ")));
+            let which = if wanted { "passing" } else { "failing" };
+            out.push(format!("{which} seeds: {}{more}", shown.join(", ")));
         }
         Some(Factor::Tz) => out.push(format!("by TZ: {}", tally(&|r| r.settings.tz.clone()))),
         Some(Factor::Locale) => out.push(format!(
@@ -165,7 +169,7 @@ fn evidence(f: Option<Factor>, arm: &ArmResult) -> Vec<String> {
             "by fake start time: {}",
             tally(&|r| r.settings.faketime.clone().unwrap_or_default())
         )),
-        Some(Factor::Tmp) => {
+        Some(Factor::Tmp) if passes_against.is_none() => {
             let first_fail = arm.runs.iter().position(|r| !r.exit.passed());
             if let Some(i) = first_fail {
                 out.push(format!(
@@ -176,9 +180,13 @@ fn evidence(f: Option<Factor>, arm: &ArmResult) -> Vec<String> {
         }
         _ => {}
     }
-    if let Some(r) = arm.runs.iter().find(|r| !r.exit.passed()) {
+    let (quoted, which) = match passes_against {
+        Some(base) => (base, "first failing baseline run"),
+        None => (arm, "first failing run"),
+    };
+    if let Some(r) = quoted.runs.iter().find(|r| !r.exit.passed()) {
         out.push(format!(
-            "first failing run: run {}, {}, output ends:",
+            "{which}: run {}, {}, output ends:",
             r.index + 1,
             r.exit.describe()
         ));
@@ -234,7 +242,7 @@ pub fn render_text(cfg: &Config, j: &Judgement, result: &TrialResult) -> String 
                 "STOPPED: the first {} runs of every arm failed. Nothing tried makes the test pass, so it looks broken rather than flaky.",
                 r.runs
             );
-            for line in evidence(None, &result.arms[0]) {
+            for line in evidence(None, &result.arms[0], None) {
                 let _ = writeln!(o, "  {line}");
             }
         } else if r.failed == 0 {
@@ -313,7 +321,8 @@ pub fn render_text(cfg: &Config, j: &Judgement, result: &TrialResult) -> String 
         for row in &guilty {
             let _ = writeln!(o, "{} - {}: {}", row.name, row.verdict.label(), row.change);
             if let Some(i) = row.arm {
-                for line in evidence(Factor::parse(&row.name), &result.arms[i]) {
+                let base = (row.verdict == Verdict::FailsLess).then(|| &result.arms[0]);
+                for line in evidence(Factor::parse(&row.name), &result.arms[i], base) {
                     let _ = writeln!(o, "  {line}");
                 }
             }
@@ -663,7 +672,7 @@ mod tests {
                 log,
             }],
         };
-        let lines = evidence(None, &arm);
+        let lines = evidence(None, &arm, None);
         let quoted = lines.last().unwrap();
         assert_eq!(
             quoted,

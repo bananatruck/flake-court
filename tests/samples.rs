@@ -489,3 +489,28 @@ fn output_to_a_pipe_has_no_progress_line_or_escape_codes() {
         "carriage return in piped output"
     );
 }
+
+#[test]
+fn evidence_for_a_factor_that_makes_the_test_pass_quotes_the_baseline() {
+    // Odd seeds fail and the baseline seed is 1, so a new seed per run makes the
+    // test pass more often. The evidence should show seeds that pass, and the
+    // output of the baseline's failure, which is the failure to explain.
+    let t = trial(
+        "fails-less",
+        &["--runs", "12", "--factors", "seed"],
+        &[
+            "sh",
+            "-c",
+            "echo \"seed {seed} is odd\"; exit $(( {seed} % 2 ))",
+        ],
+    );
+    assert_eq!(t.verdict("seed"), "FAILS LESS WITH IT", "{}", t.text);
+    assert!(t.text.contains("  passing seeds: "), "{}", t.text);
+    assert!(
+        t.text.contains(
+            "first failing baseline run: run 1, exit 1, output ends:\n    | seed 1 is odd"
+        ),
+        "{}",
+        t.text
+    );
+}
