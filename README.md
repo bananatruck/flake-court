@@ -1,0 +1,177 @@
+# Flake Court
+
+Put a flaky test on trial.
+Flake Court reruns one test under controlled changes, one factor at a time and then all together, and convicts the factor that makes it fail, with the run counts and an exact significance test as evidence.
+When the runs cannot settle a question, the verdict says "not enough runs to tell".
+
+It works with a test in any language: all it needs is a command that exits 0 when the test passes.
+It needs no root, no containers and no network access, and it has one dependency (`libc`).
+
+## Try it in two minutes
+
+On Linux with Rust and Python 3:
+
+```sh
+git clone https://github.com/bananatruck/flake-court
+cd flake-court
+cargo build --release
+./target/release/flake-court trial -- bash samples/shell/locale_decimal.sh
+```
+
+The trial takes a few seconds and ends like this (real output, abridged):
+
+```text
+FACTOR        BASELINE   WITH IT        p  VERDICT
+tz                0/30      0/30        1  NOT GUILTY
+locale            0/30     30/30  <0.0001  GUILTY
+cpu               0/30      0/30        1  NOT GUILTY
+parallel          0/30      0/30        1  NOT GUILTY
+tmp               0/30      0/30        1  NOT GUILTY
+network           0/30      0/30        1  NOT GUILTY
+
+EVIDENCE
+locale - GUILTY: non-C locales instead of LC_ALL=C
+  by locale: de_DE.UTF-8: 15/15 failed; tr_TR.UTF-8: 15/15 failed
+  first failing run: run 1, exit 1, output ends:
+    | expected '1999.00 EUR', got '1999,00 EUR' (LC_ALL=de_DE.UTF-8)
+
+VERDICT: guilty: locale.
+```
+
+`bash submission/demo.sh` runs the whole demo from the video: the probe, three trials and one JSON evidence record.
+
+## What it varies
+
+| Factor | Baseline | With the factor | Needs |
+|---|---|---|---|
+| repetition | the baseline arm itself: nothing varied | - | - |
+| `seed` | `{seed}` in the command is a fixed value (1) | a new seed per run | `{seed}` in the command, or `--seed-env NAME` |
+| `order` | `{order}` is `forward` | `{order}` is `reverse` | `{order}` in the command |
+| `tz` | `TZ=UTC` | +14:00, -03:30, +05:45 and -11:00, as POSIX TZ strings that need no zone database | - |
+| `locale` | `LC_ALL=C` | de_DE.UTF-8 and tr_TR.UTF-8, installed or compiled with `localedef` into `~/.cache/flake-court`, plus another installed locale | a locale that is installed or can be compiled |
+| `clock` | real time | a libfaketime-compatible library in `LD_PRELOAD`, starting ten seconds before a month end, a leap day, a year end and the 2038 edge | libfaketime, found in the usual paths or given with `--faketime-lib` |
+| `cpu` | no extra load | four busy threads per core while the test runs | - |
+| `parallel` | one copy | three other copies of the command started 50 ms before the observed one | - |
+| `tmp` | a fresh empty `TMPDIR` per run | one `TMPDIR` shared by every run of the arm | - |
+| `network` | the machine's network | a new network namespace with only loopback, entered through an unprivileged user namespace | the kernel allows unprivileged user namespaces |
+
+`flake-court probe` prints which factors this machine allows and why the others are not tried.
+A factor that is not available is reported as NOT TRIED with the reason, never as innocent.
+
+## How it decides
+
+- Every arm runs the same number of times (`--runs`, default 30), and the arms are interleaved run by run, so a change in machine load during the trial hits every arm alike.
+- Each factor arm is compared with the baseline by a two-sided Fisher exact test on the pass and fail counts.
+- The significance level is `--alpha` (default 0.05) divided by the number of comparisons (Bonferroni), so trying more factors does not make a false conviction more likely.
+- GUILTY means significantly more failures with the factor; FAILS LESS WITH IT means significantly fewer.
+- NOT GUILTY means no difference, from arms large enough to have convicted; the notes give the smallest failure count that would have convicted.
+- NOT ENOUGH RUNS TO TELL means either that no outcome of this many runs could have been significant, or that the rates differ within chance; in that case the notes estimate how many runs per arm would settle it if the rates held.
+- The baseline alone answers "is it flaky with nothing changed": its failure count comes with an exact (Clopper-Pearson) 95% interval.
+- If the first 10 runs of every arm fail, the test is broken rather than flaky, and the trial stops with the first failure's output.
+- Under each guilty factor the report shows which values failed (seeds, time zones, locales, fake start times) and the end of the first failing run's output.
+- `--trial-seed N` repeats a trial with exactly the same factor values; `--json PATH` writes every run with its settings, exit status and duration.
+
+## The samples
+
+Each sample is flaky for one known reason, and the test suite checks that a trial convicts that factor and acquits the others.
+
+| Sample | Language | Planted cause | Convicted factor |
+|---|---|---|---|
+| `samples/python/seed_dependent.py {seed}` | Python 3 | fails for about half of all seeds | `seed` |
+| `samples/python/order_dependent.py {order}` | Python 3 | the second test needs state the first leaves behind | `order` |
+| `samples/python/tz_snapshot.py` | Python 3 | compares local time with a snapshot recorded in UTC | `tz` |
+| `samples/shell/locale_decimal.sh` | bash | expects `printf` to write a decimal point | `locale` |
+| `samples/shell/tmp_leftover.sh` | sh | leaves a lock file in `TMPDIR` | `tmp` |
+| `examples/port_clash.rs` | Rust | binds a fixed local port | `parallel` |
+| `examples/deadline.rs` | Rust | asserts a deadline of 3 x its own CPU time | `cpu` |
+| `examples/month_end.rs` | Rust | computes "tomorrow" as day + 1 | `clock` |
+
+Build the Rust samples with `cargo build --release --examples`; they land in `target/release/examples/`.
+
+## Usage
+
+```text
+flake-court trial [OPTIONS] -- <command that runs one test>
+flake-court probe [OPTIONS] [-- <command>]
+
+  --runs N            runs per arm (default 30)
+  --factors a,b,...   only these factors (default: every available one)
+  --skip a,b,...      leave these factors out
+  --no-combined       no arm with every factor at once
+  --alpha X           family-wide significance level (default 0.05)
+  --timeout SECS      per-run time limit, counted as a failure (default 60)
+  --trial-seed N      seed for the factor values, to repeat a trial exactly
+  --baseline-seed N   the fixed seed of the baseline arm (default 1)
+  --seed-env NAME     also pass the seed in this environment variable
+  --copies N          copies running at once for the parallel factor (default 4)
+  --faketime-lib PATH a libfaketime-compatible library for the clock factor
+  --cache-dir PATH    where compiled locales are kept
+  --json PATH         write every run and verdict as JSON
+  --keep              keep the per-run directories and logs
+  --quiet             no progress line
+```
+
+The command runs directly, not through a shell; use `sh -c '...'` for pipes or `&&`.
+Each run also gets `FLAKE_COURT_SEED` and `FLAKE_COURT_ORDER` in its environment.
+For a runner that shuffles by seed, pass the seed through: for example `-- cargo test my_test -- -Z unstable-options --shuffle-seed {seed}` on nightly, or `--seed-env PYTHONHASHSEED` for hash-order effects in Python.
+
+## How it works
+
+- `src/runner.rs` starts each copy in its own process group with its output in a log file; at the end of the run, or on timeout, the whole group is killed, so a test cannot leave a server running into the next run.
+- For the network factor the child calls `unshare(CLONE_NEWUSER | CLONE_NEWNET)` between fork and exec, maps its own user and group to themselves, and brings up loopback, so the test keeps its user id and loses every interface but `lo`.
+  `probe` checks this by running a copy of itself in the namespace and confirming it sees only `lo` and can use it.
+- `src/factors.rs` probes the machine: placeholders in the command, `locale -a` and `localedef`, the libfaketime paths.
+- `src/trial.rs` builds the settings for each run, so that an arm differs from the baseline in its factor only, and runs the arms interleaved.
+- `src/stats.rs` has the exact statistics: log factorials, the Fisher exact test, binomial tails, Clopper-Pearson bounds, the conviction floor.
+- `src/verdict.rs` turns counts into verdicts and `src/report.rs` prints the table, the evidence and the JSON.
+
+## Limits
+
+- Linux only: process groups, namespaces, `LD_PRELOAD` and `/proc` are Linux mechanisms.
+- Pass or fail is the exit status; Flake Court does not parse test-runner output.
+- One test command per trial; finding which test in a suite is flaky is out of scope.
+- Order is varied only through `{order}` (the runner must accept `forward` and `reverse`) or through a runner's own seed.
+- The clock factor needs libfaketime, which is not installed on the machine this was built on.
+  The clock path is tested end to end with a minimal fake-clock library compiled from `tests/fixtures/fake_clock.c`, which implements only libfaketime's `@YYYY-MM-DD HH:MM:SS` form; real libfaketime has not been tried.
+  `LD_PRELOAD` does not reach statically linked binaries or runtimes that read the clock without libc (Go, for example).
+- The network factor needs unprivileged user namespaces; some distributions restrict them (Ubuntu 24.04, for example, through AppArmor), and then the factor is NOT TRIED.
+- The cpu and parallel factors are real contention, so on a machine that is already busy the baseline of a timing-sensitive test can fail too; the report then shows it under "Repetition alone".
+  Four parallel copies on a two-core machine are also CPU pressure, so a timing test can be convicted by both.
+- The baseline uses `LC_ALL=C` and `TZ=UTC`; a test that only passes in another locale or zone will show as broken or as FAILS LESS WITH IT.
+- A test that hangs costs `--timeout` seconds per run, in every arm.
+- Statistics: Bonferroni is conservative, and the "runs needed" estimate assumes the observed rates hold.
+- Factors can cancel each other in the combined arm (for example, each copy in its own network namespace has its own ports); the report says so when a single factor is guilty and the combined arm is not.
+
+## Tests
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
+```
+
+`cargo test` runs the unit tests (statistics against hand-computed and textbook values, verdict rules, settings, argument parsing), then `tests/samples.rs`, which puts every sample on trial and checks the verdicts, then `tests/timing.rs`, which runs the deadline sample alone so other tests do not load the machine while it measures contention.
+The locale, clock and network checks skip themselves, with a message, where the machine cannot provide the factor.
+CI runs the same four commands (`.github/workflows/ci.yml`).
+
+## Third-party parts
+
+| Part | Use | Licence |
+|---|---|---|
+| [`libc`](https://crates.io/crates/libc) crate | system calls (process groups, namespaces, `ioctl`) | MIT or Apache-2.0 |
+| [`actions/checkout`](https://github.com/actions/checkout) | CI | MIT |
+| [`dtolnay/rust-toolchain`](https://github.com/dtolnay/rust-toolchain) | CI | MIT or Apache-2.0 |
+
+The Python and shell samples use only the standard library and coreutils.
+The date conversion in `examples/month_end.rs` follows the `civil_from_days` algorithm from Howard Hinnant's "chrono-Compatible Low-Level Date Algorithms", written out in Rust.
+
+## Status
+
+Built from scratch for the Silicon Valley Buildathon (Devpost), December 2026.
+It works on Linux for the factors listed above, and every factor has been run against its sample on the build machine; the clock factor only with the test fixture library, not with real libfaketime.
+See `submission/DEVPOST.md` for the submission text, including how AI coding agents were used.
+
+## Licence
+
+MIT, see `LICENSE`.
