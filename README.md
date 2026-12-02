@@ -161,6 +161,17 @@ cargo build --release
 The locale, clock and network checks skip themselves, with a message, where the machine cannot provide the factor.
 CI runs the same four commands (`.github/workflows/ci.yml`).
 
+### What the tests changed
+
+Each item names the commit and the test that holds it in place.
+
+- The locale sample breaks only under a decimal comma, so an installed `en_US` was no test of it: the locale factor now always tries `de_DE.UTF-8` and `tr_TR.UTF-8`, compiling them if needed (commit `f705c29`, `locale_sample_convicts_the_locale_when_one_is_available`).
+- The trial of `port_clash` convicted `parallel` but acquitted the combined arm, because in its own network namespace each copy has its own ports; the report now says so instead of looking self-contradictory (commit `7955a53`, `port_sample_convicts_parallel_copies`).
+- Judging arms of 2000 runs took about 100 seconds per factor in a release build, while the report itself suggests run counts in the thousands; log factorials are now cached (`large_arms_are_judged_in_reasonable_time`).
+- A command that could not be started used to count as ten failed runs and a "broken" test; it is now an error with no verdict (`a_command_that_cannot_start_is_an_error_not_evidence`).
+- Ctrl-C used to leave the running test behind, because each run has its own process group; Flake Court now kills it and cleans up (`an_interrupt_stops_the_running_test_and_cleans_up`).
+- A baseline that always failed while one factor made the test pass ended with "no factor convicted"; the closing verdict now names that factor (`a_factor_that_makes_the_test_pass_is_named_in_the_verdict`).
+
 ## Third-party parts
 
 | Part | Use | Licence |
