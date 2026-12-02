@@ -437,18 +437,37 @@ mod tests {
         );
     }
 
+    /// True while `pid` is a live process; a zombie counts as gone, since a
+    /// container's init may not reap orphans.
+    fn alive(pid: &str) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit(')')
+                .next()
+                .is_some_and(|rest| !rest.trim_start().starts_with('Z'))
+        })
+    }
+
     #[test]
     fn timeout_kills_the_whole_group() {
+        // A background descendant records its own pid; after the timeout it
+        // must be gone, not merely late.
         let d = scratch("timeout");
-        let marker = d.join("survived");
-        let script = format!("(sleep 1; touch {}) & sleep 30", marker.display());
+        let pidfile = d.join("descendant.pid");
+        let _ = std::fs::remove_file(&pidfile);
+        let script = format!("sleep 30 & echo $! > {}; sleep 30", pidfile.display());
         let mut s = spec(&["sh", "-c", &script], &d);
-        s.timeout = Duration::from_millis(200);
+        s.timeout = Duration::from_secs(1);
         let o = run(&s);
         assert_eq!(o.exit, Exit::Timeout);
         assert!(o.duration < Duration::from_secs(5));
-        thread::sleep(Duration::from_millis(1500));
-        assert!(!marker.exists(), "background child outlived the run");
+        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        let pid = pid.trim();
+        assert!(!pid.is_empty());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!alive(pid), "background descendant {pid} outlived the run");
     }
 
     #[test]
