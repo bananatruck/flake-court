@@ -50,8 +50,16 @@ fn locale_sample_convicts_the_locale_when_one_is_available() {
         &["--runs", "20"],
         &["bash", "samples/shell/locale_decimal.sh"],
     );
-    if t.verdict("locale") == "NOT TRIED" {
-        eprintln!("no non-C locale on this machine; skipping the conviction check");
+    // The sample breaks only where the decimal separator is a comma.
+    let comma_locale = [
+        "\"locale\": \"de_DE",
+        "\"locale\": \"tr_TR",
+        "\"locale\": \"fr_FR",
+    ]
+    .iter()
+    .any(|k| t.json.contains(k));
+    if !comma_locale {
+        eprintln!("no decimal-comma locale available here; skipping the conviction check");
         return;
     }
     t.assert_only_guilty("locale");
@@ -136,6 +144,22 @@ fn a_broken_test_stops_the_trial() {
         t.text
     );
     assert!(t.json.contains("\"stopped_early\": true"));
+    assert!(
+        t.text.contains("first failing run: run 1, exit 1"),
+        "{}",
+        t.text
+    );
+}
+
+#[test]
+fn a_missing_program_is_reported_as_broken() {
+    let t = trial(
+        "missing",
+        &["--runs", "10", "--factors", "tz"],
+        &["/nonexistent/flake-court-sample"],
+    );
+    assert!(t.text.contains("STOPPED"), "{}", t.text);
+    assert!(t.text.contains("could not start"), "{}", t.text);
 }
 
 #[test]

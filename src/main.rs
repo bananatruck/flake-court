@@ -225,15 +225,12 @@ fn print_probe(caps: &Capabilities) {
             Ok(()) => {
                 let extra = match f {
                     Factor::Locale => caps.locale.as_ref().map_or(String::new(), |l| {
-                        format!(
-                            " ({}{})",
-                            l.names.join(", "),
-                            if l.locpath.is_some() {
-                                ", compiled with localedef"
-                            } else {
-                                ""
-                            }
-                        )
+                        let compiled = if l.compiled.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; compiled with localedef: {}", l.compiled.join(", "))
+                        };
+                        format!(" ({}{})", l.names.join(", "), compiled)
                     }),
                     Factor::Clock => caps
                         .clock

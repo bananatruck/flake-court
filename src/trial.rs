@@ -169,9 +169,10 @@ pub fn spec_for(
         set_env.push((name.clone(), s.seed.to_string()));
     }
     match &caps.locale {
-        Ok(set) if s.locale != "C" && set.locpath.is_some() => {
-            let p = set.locpath.as_ref().unwrap();
-            set_env.push(("LOCPATH".into(), p.display().to_string()));
+        Ok(set) if set.compiled.contains(&s.locale) => {
+            if let Some(p) = &set.locpath {
+                set_env.push(("LOCPATH".into(), p.display().to_string()));
+            }
         }
         _ => remove_env.push("LOCPATH".into()),
     }
@@ -366,6 +367,7 @@ mod tests {
             locale: Ok(LocaleSet {
                 names: vec!["de_DE.UTF-8".into()],
                 locpath: Some("/cache/locales".into()),
+                compiled: vec!["de_DE.UTF-8".into()],
             }),
             clock: Err("none".into()),
             network: Ok(()),

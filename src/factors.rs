@@ -105,8 +105,10 @@ pub struct Capabilities {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocaleSet {
     pub names: Vec<String>,
-    /// Set as LOCPATH when the locales were compiled into a private directory.
+    /// Where compiled locales live; set as LOCPATH only for those, because a
+    /// LOCPATH hides the system's installed locales.
     pub locpath: Option<PathBuf>,
+    pub compiled: Vec<String>,
 }
 
 impl Capabilities {
@@ -170,10 +172,9 @@ pub fn pick_installed_locales(locale_a: &str) -> Vec<String> {
             base != "C" && base != "POSIX"
         })
         .collect();
-    let normal = |s: &str| s.to_lowercase().replace("utf-8", "utf8");
     let mut picked: Vec<String> = Vec::new();
     for want in PREFERRED_LOCALES {
-        if let Some(have) = installed.iter().find(|h| normal(h) == normal(want)) {
+        if let Some(have) = installed.iter().find(|h| same_locale(h, want)) {
             picked.push(have.to_string());
         }
     }
@@ -183,7 +184,9 @@ pub fn pick_installed_locales(locale_a: &str) -> Vec<String> {
         }
         // Prefer UTF-8 locales that differ from English in number formatting
         // when possible, but any non-C locale is a real change.
-        if !picked.iter().any(|p| p == have) && normal(have).contains("utf8") {
+        if !picked.iter().any(|p| p == have)
+            && have.to_lowercase().replace('-', "").contains("utf8")
+        {
             picked.push(have.to_string());
         }
     }
@@ -191,37 +194,61 @@ pub fn pick_installed_locales(locale_a: &str) -> Vec<String> {
     picked
 }
 
-/// Locales for the locale factor: installed ones if any, otherwise compiled with
-/// `localedef` into `cache` (no privileges needed; selected with LOCPATH).
-pub fn find_locales(cache: &Path) -> Result<LocaleSet, String> {
-    if let Ok(out) = Command::new("locale").arg("-a").output() {
-        let names = pick_installed_locales(&String::from_utf8_lossy(&out.stdout));
-        if !names.is_empty() {
-            return Ok(LocaleSet {
-                names,
-                locpath: None,
-            });
-        }
+fn same_locale(a: &str, b: &str) -> bool {
+    let normal = |s: &str| s.to_lowercase().replace("utf-8", "utf8");
+    normal(a) == normal(b)
+}
+
+/// Compile one locale with `localedef` into `dir` (no privileges needed) unless
+/// it is already there. True when the compiled files exist afterwards.
+fn compile_locale(dir: &Path, name: &str) -> bool {
+    let (lang, charset) = name.split_once('.').unwrap_or((name, "UTF-8"));
+    let target = dir.join(name);
+    let ready = |t: &Path| t.join("LC_CTYPE").is_file() && t.join("LC_NUMERIC").exists();
+    if ready(&target) {
+        return true;
     }
+    if !Path::new("/usr/share/i18n/locales").join(lang).is_file() {
+        return false;
+    }
+    let _ = std::fs::create_dir_all(dir);
+    // localedef exits non-zero for some harmless warnings, so success is judged
+    // by the files it wrote.
+    let _ = Command::new("localedef")
+        .args(["-i", lang, "-f", charset])
+        .arg(&target)
+        .output();
+    ready(&target)
+}
+
+/// Locales for the locale factor. de_DE.UTF-8 and tr_TR.UTF-8 are wanted in
+/// every trial, because they break the most assumptions (decimal comma, dotless
+/// i); each is taken from the installed locales or, failing that, compiled into
+/// `cache`. Other installed locales fill the set up to three.
+pub fn find_locales(cache: &Path) -> Result<LocaleSet, String> {
+    let listing = Command::new("locale")
+        .arg("-a")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let installed = pick_installed_locales(&listing);
     let dir = cache.join("locales");
     let mut names = Vec::new();
+    let mut compiled = Vec::new();
     for want in &PREFERRED_LOCALES[..2] {
-        let (lang, charset) = want.split_once('.').unwrap_or((want, "UTF-8"));
-        let target = dir.join(want);
-        if !target.join("LC_CTYPE").is_file() {
-            if !Path::new("/usr/share/i18n/locales").join(lang).is_file() {
-                continue;
-            }
-            let _ = std::fs::create_dir_all(&dir);
-            // localedef exits non-zero for some harmless warnings, so success is
-            // judged by the files it wrote.
-            let _ = Command::new("localedef")
-                .args(["-i", lang, "-f", charset])
-                .arg(&target)
-                .output();
-        }
-        if target.join("LC_CTYPE").is_file() && target.join("LC_NUMERIC").exists() {
+        if let Some(have) = installed.iter().find(|h| same_locale(h, want)) {
+            names.push(have.clone());
+        } else if compile_locale(&dir, want) {
             names.push(want.to_string());
+            compiled.push(want.to_string());
+        }
+    }
+    for have in installed {
+        if names.len() >= 3 {
+            break;
+        }
+        if !names.iter().any(|n| same_locale(n, &have)) {
+            names.push(have);
         }
     }
     if names.is_empty() {
@@ -229,7 +256,8 @@ pub fn find_locales(cache: &Path) -> Result<LocaleSet, String> {
     } else {
         Ok(LocaleSet {
             names,
-            locpath: Some(dir),
+            locpath: (!compiled.is_empty()).then_some(dir),
+            compiled,
         })
     }
 }

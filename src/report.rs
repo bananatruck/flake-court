@@ -226,6 +226,9 @@ pub fn render_text(cfg: &Config, j: &Judgement, result: &TrialResult) -> String 
                 "STOPPED: the first {} runs of every arm failed. Nothing tried makes the test pass, so it looks broken rather than flaky.",
                 r.runs
             );
+            for line in evidence(None, &result.arms[0]) {
+                let _ = writeln!(o, "  {line}");
+            }
         } else if r.failed == 0 {
             let _ = writeln!(
                 o,
