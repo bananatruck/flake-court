@@ -34,6 +34,8 @@ locale - GUILTY: non-C locales instead of LC_ALL=C
   by locale: de_DE.UTF-8: 15/15 failed; tr_TR.UTF-8: 15/15 failed
   first failing run: run 1, exit 1, output ends:
     | expected '1999.00 EUR', got '1999,00 EUR' (LC_ALL=de_DE.UTF-8)
+  to repeat run 1 by hand, outside Flake Court:
+    env -u LANGUAGE -u FAKETIME TZ=UTC LC_ALL=de_DE.UTF-8 LANG=de_DE.UTF-8 FLAKE_COURT_SEED=1 FLAKE_COURT_ORDER=forward LOCPATH=/root/.cache/flake-court/locales bash samples/shell/locale_decimal.sh
 
 VERDICT: guilty: locale.
 ```
@@ -71,6 +73,8 @@ A factor that is not available is reported as NOT TRIED with the reason, never a
 - If the first 10 runs of every arm fail, the test is broken rather than flaky, and the trial stops with the first failure's output; every factor that was compared is then NOT JUDGED.
 - A command that cannot be started (not found, not executable) is an error, not a failed run: the trial stops at once with exit status 1 and gives no verdict.
 - Under each guilty factor the report shows which values failed (seeds, time zones, locales, fake start times) and the end of the first failing run's output.
+- Under each guilty factor the report also prints the first failing run as one shell command, ready to copy: its environment (without the per-run `TMPDIR`, which is deleted after the trial) and its command line, to run once by hand outside Flake Court; `--json` carries the same line as `reproduce`.
+  The cpu, parallel, tmp and network factors are not environment variables, so for them the report says in one line what the run needs instead.
 - `--trial-seed N` repeats a trial with exactly the same factor values; `--json PATH` writes every run with its settings, exit status and duration.
 
 ## The samples
@@ -116,7 +120,7 @@ flake-court probe [OPTIONS] [-- <command>]
 Exit status: 0 when the trial finished, whatever the verdict (read the verdict from the report or from `--json`); 1 for an error, such as a command that could not be started or a file that could not be written; 2 for a usage error; 130 when interrupted.
 
 The command runs directly, not through a shell; use `sh -c '...'` for pipes or `&&`.
-Each run also gets `FLAKE_COURT_SEED` and `FLAKE_COURT_ORDER` in its environment.
+Each run also gets `FLAKE_COURT_SEED` and `FLAKE_COURT_ORDER` in its environment, and `FLAKE_COURT_RUN`, a mark that tells the run's processes apart when they are cleaned up.
 For a runner that shuffles by seed, pass the seed through: for example `-- cargo test my_test -- -Z unstable-options --shuffle-seed {seed}` on nightly, or `--seed-env PYTHONHASHSEED` for hash-order effects in Python.
 
 ## How it works
@@ -145,7 +149,8 @@ For a runner that shuffles by seed, pass the seed through: for example `-- cargo
   Four parallel copies on a two-core machine are also CPU pressure, so a timing test can be convicted by both.
 - The baseline uses `LC_ALL=C` and `TZ=UTC`; a test that only passes in another locale or zone will show as broken or as FAILS LESS WITH IT.
 - A test that hangs costs `--timeout` seconds per run, in every arm.
-- A process that leaves the run's process group (for example a daemon started with `setsid`) is not killed at the end of the run, and if it keeps the test's output open, each run waits up to 2 seconds more for the output to end.
+- A process that leaves the run's process group (for example a daemon started with `setsid`) is still killed at the end of the run: Flake Court is the child subreaper of everything it starts (`PR_SET_CHILD_SUBREAPER`), and kills the orphans that carry the run's `FLAKE_COURT_RUN` mark in their environment.
+  One that also clears its environment (exec with an empty one) escapes, and if it keeps the test's output open, each run waits up to 2 seconds more for the output to end.
 - Statistics: Bonferroni is conservative, and the "runs needed" estimate assumes the observed rates hold.
 - Factors can cancel each other in the combined arm (for example, each copy in its own network namespace has its own ports); the report says so when a single factor is guilty and the combined arm is not.
 
@@ -172,12 +177,14 @@ Each item names the commit and the test that holds it in place.
 - A command that could not be started used to count as ten failed runs and a "broken" test; it is now an error with no verdict (`a_command_that_cannot_start_is_an_error_not_evidence`).
 - Ctrl-C used to leave the running test behind, because each run has its own process group; Flake Court now kills it and cleans up (`an_interrupt_stops_the_running_test_and_cleans_up`).
 - A baseline that always failed while one factor made the test pass ended with "no factor convicted"; the closing verdict now names that factor (`a_factor_that_makes_the_test_pass_is_named_in_the_verdict`).
+- A test that started a daemon with `setsid` left it running after the run, outside the process group that is killed; Flake Court is now the child subreaper and kills such orphans (commit `c8844f6`, `a_process_that_leaves_the_group_is_killed_after_the_run`).
+- The deadline sample's test once failed on a GitHub runner that missed the deadline in only 5 of 12 loaded runs; with 30 runs the exact chance of such a failure was still several percent on a shared two-core machine, so the test now uses 60 (commit `80236dc`, `deadline_sample_convicts_cpu_pressure`).
 
 ## Third-party parts
 
 | Part | Use | Licence |
 |---|---|---|
-| [`libc`](https://crates.io/crates/libc) crate | system calls (process groups, namespaces, `ioctl`) | MIT or Apache-2.0 |
+| [`libc`](https://crates.io/crates/libc) crate | system calls (process groups, namespaces, `ioctl`, `prctl`) | MIT or Apache-2.0 |
 | [`actions/checkout`](https://github.com/actions/checkout) | CI | MIT |
 | [`dtolnay/rust-toolchain`](https://github.com/dtolnay/rust-toolchain) | CI | MIT or Apache-2.0 |
 

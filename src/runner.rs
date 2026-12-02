@@ -1,8 +1,9 @@
 //! Running one copy of the command under test.
 //!
 //! Each run gets its own process group, so a timeout or the end of the run can
-//! clean up anything the test left running, and its output goes to a log file
-//! that the report can quote from.
+//! clean up anything the test left running (a process that left the group with
+//! setsid is found as an orphan reparented to Flake Court), and its output goes
+//! to a log file that the report can quote from.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -11,7 +12,7 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -102,6 +103,7 @@ pub struct Running {
     started: Instant,
     timeout: Duration,
     output: OutputTail,
+    mark: String,
 }
 
 impl Running {
@@ -135,6 +137,7 @@ impl Running {
         };
         let duration = self.started.elapsed();
         kill_group(self.pgid);
+        kill_leftovers(&self.mark);
         self.output.finish();
         Outcome { exit, duration }
     }
@@ -145,6 +148,7 @@ impl Running {
     pub fn kill(mut self) {
         kill_group(self.pgid);
         let _ = self.child.wait();
+        kill_leftovers(&self.mark);
         self.output.finish();
     }
 }
@@ -172,6 +176,12 @@ pub fn start(spec: &RunSpec) -> Result<Running, Outcome> {
     File::create(&spec.log).map_err(|e| fail(format!("log file: {e}")))?;
     let (read_end, write_end) = pipe().map_err(|e| fail(format!("output pipe: {e}")))?;
     let write_end2 = write_end.try_clone().map_err(|e| fail(e.to_string()))?;
+    become_subreaper();
+    let mark = format!(
+        "{}-{}",
+        std::process::id(),
+        RUN_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -183,6 +193,7 @@ pub fn start(spec: &RunSpec) -> Result<Running, Outcome> {
     for (k, v) in &spec.set_env {
         cmd.env(k, v);
     }
+    cmd.env(RUN_MARK, &mark);
     let netns = if spec.isolate_network {
         Some(NetnsSetup::prepare())
     } else {
@@ -214,6 +225,7 @@ pub fn start(spec: &RunSpec) -> Result<Running, Outcome> {
                 started,
                 timeout: spec.timeout,
                 output: OutputTail::start(read_end, spec.log.clone()),
+                mark,
             })
         }
         Err(e) => Err(fail(e.to_string())),
@@ -286,9 +298,82 @@ impl OutputTail {
     }
 }
 
-// limit: a process that calls setsid() leaves the group and survives
-// kill_group; becoming a child subreaper (PR_SET_CHILD_SUBREAPER) and killing
-// reparented orphans would catch it.
+/// Environment variable that marks every process of one run, so the processes
+/// that left the run's group can be told apart from other children.
+const RUN_MARK: &str = "FLAKE_COURT_RUN";
+
+static RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Make this process the reaper of its orphaned descendants (Linux), so a
+/// process that leaves a run's group with setsid() is reparented here when its
+/// parent dies, and `kill_leftovers` can find it.
+fn become_subreaper() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        // SAFETY: prctl with PR_SET_CHILD_SUBREAPER only sets a process flag.
+        ONCE.call_once(|| unsafe {
+            libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+        });
+    }
+}
+
+/// Kill and reap the processes of one run that outlived its process group:
+/// children of this process (reparented to it as subreaper) whose environment
+/// carries the run's mark. Repeats until none are left, since killing one can
+/// orphan its own children.
+// limit: a leftover that cleared its environment (exec with an empty one), or
+// a platform without child subreapers, escapes this; a PID namespace per run
+// would catch both.
+fn kill_leftovers(mark: &str) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // SAFETY: getpid cannot fail.
+        let me = unsafe { libc::getpid() };
+        let needle = format!("{RUN_MARK}={mark}");
+        for _ in 0..100 {
+            let left = marked_children(me, needle.as_bytes());
+            if left.is_empty() {
+                return;
+            }
+            for pid in left {
+                // SAFETY: pid is a child of this process, so it cannot have
+                // been reaped and reused before this waitpid.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    libc::waitpid(pid, std::ptr::null_mut(), 0);
+                }
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = mark;
+}
+
+/// Children of `parent` whose environment contains `needle`, from /proc.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn marked_children(parent: i32, needle: &[u8]) -> Vec<i32> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|&pid| {
+            // The parent pid is the second field after the command name,
+            // which is in parentheses and may itself contain spaces.
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit(')')
+                    .next()
+                    .and_then(|rest| rest.split_whitespace().nth(1))
+                    .and_then(|ppid| ppid.parse::<i32>().ok())
+                    == Some(parent)
+            })
+        })
+        .filter(|&pid| {
+            std::fs::read(format!("/proc/{pid}/environ"))
+                .is_ok_and(|env| env.split(|&b| b == 0).any(|kv| kv == needle))
+        })
+        .collect()
+}
 
 /// Run one copy to the end.
 pub fn run(spec: &RunSpec) -> Outcome {
@@ -472,6 +557,49 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!alive(pid), "background descendant {pid} outlived the run");
+    }
+
+    /// Wait up to five seconds for `pid` to be gone.
+    fn gone(pid: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        !alive(pid)
+    }
+
+    #[test]
+    fn a_process_that_leaves_the_group_is_killed_after_the_run() {
+        // setsid takes the daemon out of the run's process group, so killing
+        // the group does not reach it. It records its own pid, then the run
+        // times out (first script) or ends normally (second): either way the
+        // daemon must be gone, and the run must not wait on the output it
+        // still holds open.
+        let d = scratch("setsid");
+        for (n, rest) in [(1, "sleep 30"), (2, "exit 0")] {
+            let pidfile = d.join(format!("daemon-{n}.pid"));
+            let _ = std::fs::remove_file(&pidfile);
+            let script = format!(
+                "setsid sh -c 'echo $$ > {}; exec sleep 30' & \
+                 while ! test -s {}; do sleep 0.01; done; {rest}",
+                pidfile.display(),
+                pidfile.display()
+            );
+            let mut s = spec(&["sh", "-c", &script], &d);
+            s.timeout = Duration::from_secs(1);
+            let started = Instant::now();
+            let o = run(&s);
+            assert_eq!(o.exit, if n == 1 { Exit::Timeout } else { Exit::Code(0) });
+            assert!(
+                started.elapsed() < Duration::from_millis(1800),
+                "run took {:?}",
+                started.elapsed()
+            );
+            let pid = std::fs::read_to_string(&pidfile).unwrap();
+            let pid = pid.trim();
+            assert!(!pid.is_empty());
+            assert!(gone(pid), "setsid daemon {pid} outlived the run");
+        }
     }
 
     #[test]

@@ -518,3 +518,101 @@ fn evidence_for_a_factor_that_makes_the_test_pass_quotes_the_baseline() {
         t.text
     );
 }
+
+#[test]
+fn the_printed_line_repeats_the_failure_outside_flake_court() {
+    // For each convicted factor the report prints how to repeat the first
+    // failing run by hand. Run that line in a plain shell: it must fail, and
+    // the JSON must carry the same line.
+    for (factor, cmd) in [
+        (
+            "seed",
+            &["python3", "samples/python/seed_dependent.py", "{seed}"][..],
+        ),
+        (
+            "order",
+            &["python3", "samples/python/order_dependent.py", "{order}"][..],
+        ),
+        ("tz", &["python3", "samples/python/tz_snapshot.py"][..]),
+    ] {
+        let t = trial(
+            &format!("repro-{factor}"),
+            &["--runs", "20", "--factors", factor],
+            cmd,
+        );
+        t.assert_only_guilty(factor);
+        let mut lines = t.text.lines();
+        lines
+            .find(|l| l.trim_start().starts_with("to repeat run "))
+            .unwrap_or_else(|| panic!("no line to repeat the run\n{}", t.text));
+        let line = lines.next().unwrap().trim();
+        assert!(line.starts_with("env "), "{line}");
+        assert!(
+            t.json.contains(&format!(
+                "\"command\": \"{}\"",
+                line.replace('\\', "\\\\").replace('"', "\\\"")
+            )),
+            "{}",
+            t.json
+        );
+        let out = Command::new("sh")
+            .args(["-c", line])
+            .current_dir(root())
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "{factor}: {line} passed\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+#[test]
+fn a_trial_without_a_verdict_leaves_an_earlier_json_report_alone() {
+    // The JSON path is checked before any run. A trial that then ends without
+    // a verdict must not truncate or delete a report that was already there,
+    // for example the one from the previous trial.
+    let dir = scratch("json-keep");
+    let json = dir.join("report.json");
+    std::fs::write(&json, "{\"earlier\": true}\n").unwrap();
+    let out = Command::new(exe())
+        .args([
+            "trial",
+            "--quiet",
+            "--runs",
+            "3",
+            "--factors",
+            "tz",
+            "--json",
+        ])
+        .arg(&json)
+        .args(["--", "/nonexistent/flake-court-sample"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(&json).ok().as_deref(),
+        Some("{\"earlier\": true}\n")
+    );
+    // A trial that finishes replaces it with the new report, with nothing of
+    // the old one left over.
+    let out = Command::new(exe())
+        .args([
+            "trial",
+            "--quiet",
+            "--runs",
+            "3",
+            "--factors",
+            "tz",
+            "--json",
+        ])
+        .arg(&json)
+        .args(["--", "true"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = std::fs::read_to_string(&json).unwrap();
+    assert!(text.starts_with("{\n  \"tool\": \"flake-court\""), "{text}");
+    assert!(!text.contains("earlier"), "{text}");
+}

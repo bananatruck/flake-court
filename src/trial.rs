@@ -200,6 +200,72 @@ pub fn spec_for(
     }
 }
 
+/// How to run the test once by hand, outside Flake Court, the way a failing
+/// run of a convicted factor ran it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reproduce {
+    /// A shell command line, ready to copy: the run's environment and command.
+    Command(String),
+    /// The factor is not an environment (load, copies, a shared directory, a
+    /// namespace), so there is no single command line; what it needs instead.
+    Note(String),
+}
+
+/// The way to repeat one run with settings `s` by hand, for a convicted factor.
+/// The per-run temporary directory is left out: it is deleted after the trial.
+pub fn reproduce(cfg: &Config, caps: &Capabilities, f: Factor, s: &Settings) -> Reproduce {
+    let note = |what: String| {
+        Reproduce::Note(format!(
+            "{} cannot be set by an environment variable: {what}",
+            f.name()
+        ))
+    };
+    match f {
+        Factor::Cpu => {
+            return note("run the test by hand while other work keeps every core busy.".into())
+        }
+        Factor::Parallel => {
+            return note(format!(
+                "start {} copies of the test at the same moment.",
+                s.copies
+            ))
+        }
+        Factor::Tmp => {
+            return note(
+                "point TMPDIR at one directory and run the test there again and again.".into(),
+            )
+        }
+        Factor::Network => {
+            return note("run the test in a network namespace that has only loopback.".into())
+        }
+        _ => {}
+    }
+    let spec = spec_for(cfg, caps, s, Path::new("."), PathBuf::new());
+    let mut words = vec!["env".to_string()];
+    for k in &spec.remove_env {
+        words.push("-u".into());
+        words.push(shell_quote(k));
+    }
+    for (k, v) in &spec.set_env {
+        if !matches!(k.as_str(), "TMPDIR" | "TMP" | "TEMP") {
+            words.push(format!("{k}={}", shell_quote(v)));
+        }
+    }
+    words.extend(spec.argv.iter().map(|a| shell_quote(a)));
+    Reproduce::Command(words.join(" "))
+}
+
+/// A word for a POSIX shell: as it is when it has no special characters,
+/// otherwise in single quotes.
+pub fn shell_quote(w: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@%+,=".contains(c);
+    if !w.is_empty() && w.chars().all(plain) {
+        w.to_string()
+    } else {
+        format!("'{}'", w.replace('\'', "'\\''"))
+    }
+}
+
 /// Busy threads that keep every core loaded until dropped.
 struct CpuLoad {
     stop: Arc<AtomicBool>,
@@ -464,6 +530,42 @@ mod tests {
         let s1 = settings_for(&c, &caps(), arm, 1, 1).seed;
         assert_ne!(s0, s1);
         assert_eq!(s0, settings_for(&c, &caps(), arm, 1, 0).seed);
+    }
+
+    #[test]
+    fn words_are_quoted_for_the_shell() {
+        assert_eq!(shell_quote("de_DE.UTF-8"), "de_DE.UTF-8");
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("$HOME"), "'$HOME'");
+    }
+
+    #[test]
+    fn reproduce_is_the_failing_run_s_environment_and_command() {
+        let c = cfg();
+        let arm = Arm {
+            name: "tz".into(),
+            factors: vec![Factor::Tz],
+        };
+        let s = settings_for(&c, &caps(), &arm, 2, 1);
+        let Reproduce::Command(line) = reproduce(&c, &caps(), Factor::Tz, &s) else {
+            panic!("tz is an environment variable");
+        };
+        assert!(line.starts_with("env -u LANGUAGE "), "{line}");
+        assert!(
+            line.contains(&format!(" TZ={} ", shell_quote(&s.tz))),
+            "{line}"
+        );
+        assert!(line.contains(" PYTHONHASHSEED=1 "), "{line}");
+        assert!(line.ends_with(" t 1 forward"), "{line}");
+        assert!(!line.contains("TMPDIR"), "{line}");
+        assert!(!line.contains("FLAKE_COURT_RUN"), "{line}");
+        let cpu = settings_for(&c, &caps(), &plan_arms(&[Factor::Cpu], false)[1], 1, 0);
+        assert!(matches!(
+            reproduce(&c, &caps(), Factor::Cpu, &cpu),
+            Reproduce::Note(n) if n.starts_with("cpu cannot be set by an environment variable")
+        ));
     }
 
     #[test]

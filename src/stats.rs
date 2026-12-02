@@ -194,6 +194,63 @@ mod tests {
         assert!(close(ln_factorial(5), 120f64.ln(), 1e-12));
     }
 
+    /// The direct sum `ln_factorial` used before the table was cached.
+    fn ln_factorial_uncached(n: u64) -> f64 {
+        (2..=n).map(|i| (i as f64).ln()).sum()
+    }
+
+    /// `fisher_two_sided` as it was before the cache, on the direct sum.
+    fn fisher_uncached(a: u64, b: u64, c: u64, d: u64) -> f64 {
+        let ln_choose = |n: u64, k: u64| {
+            ln_factorial_uncached(n) - ln_factorial_uncached(k) - ln_factorial_uncached(n - k)
+        };
+        let (r1, r2, fails) = (a + b, c + d, a + c);
+        let ln_den = ln_choose(r1 + r2, fails);
+        let ln_p = |x: u64| ln_choose(r1, x) + ln_choose(r2, fails - x) - ln_den;
+        let (lo, hi) = (fails.saturating_sub(r2), r1.min(fails));
+        let cutoff = ln_p(a) + 1e-7_f64.ln_1p();
+        let extreme: Vec<f64> = (lo..=hi).map(ln_p).filter(|&lp| lp <= cutoff).collect();
+        if extreme.len() as u64 == hi - lo + 1 {
+            return 1.0;
+        }
+        extreme.into_iter().map(f64::exp).sum::<f64>().min(1.0)
+    }
+
+    #[test]
+    fn the_cached_table_gives_the_same_bits_as_the_direct_sum() {
+        // The cache adds ln(i) to ln((i-1)!) in the same order as the direct
+        // sum, so every value is bit for bit the same, whatever order the
+        // table is filled in; ln(0!) and ln(1!) differ at most in the sign of
+        // zero, which no comparison or exp can see.
+        for n in (0..=5000).rev().step_by(7).chain(0..=5000) {
+            let (cached, direct) = (ln_factorial(n), ln_factorial_uncached(n));
+            assert_eq!(cached, direct, "ln({n}!)");
+            if n >= 2 {
+                assert_eq!(cached.to_bits(), direct.to_bits(), "ln({n}!)");
+            }
+        }
+        // Every table of the arm sizes a trial uses, and a spread of large ones.
+        let mut tables = Vec::new();
+        for n in [1, 5, 12, 30] {
+            for a in 0..=n {
+                for c in 0..=n {
+                    tables.push((a, n - a, c, n - c));
+                }
+            }
+        }
+        for (r1, r2) in [(200, 200), (1000, 1000), (30, 1000)] {
+            for a in (0..=r1).step_by(r1 as usize / 10) {
+                for c in (0..=r2).step_by(r2 as usize / 10) {
+                    tables.push((a, r1 - a, c, r2 - c));
+                }
+            }
+        }
+        for (a, b, c, d) in tables {
+            let (new, old) = (fisher_two_sided(a, b, c, d), fisher_uncached(a, b, c, d));
+            assert_eq!(new.to_bits(), old.to_bits(), "({a}, {b}, {c}, {d})");
+        }
+    }
+
     #[test]
     fn fisher_lady_tasting_tea() {
         // Fisher's own example: 3 of 4 right each way. Two-sided p = 34/70.

@@ -2,7 +2,7 @@
 
 use crate::factors::{Capabilities, Factor, ALL};
 use crate::runner;
-use crate::trial::{ArmResult, Config, TrialResult};
+use crate::trial::{self, ArmResult, Config, Reproduce, TrialResult};
 use crate::verdict::{self, Counts, Repetition, Verdict};
 use std::fmt::Write as _;
 
@@ -14,6 +14,9 @@ pub struct Row {
     pub verdict: Verdict,
     pub counts: Option<Counts>,
     pub arm: Option<usize>,
+    /// For a guilty factor: the first failing run's number and how to repeat
+    /// that run by hand.
+    pub reproduce: Option<(u64, Reproduce)>,
 }
 
 #[derive(Clone, Debug)]
@@ -50,16 +53,22 @@ pub fn judge_trial(
         let row = match (arm, caps.availability(f)) {
             (Some(i), _) => {
                 let c = counts(&result.arms[i]);
+                let verdict = if result.stopped_early {
+                    Verdict::NotJudged
+                } else {
+                    verdict::judge(c, threshold)
+                };
+                let reproduce = (verdict == Verdict::Guilty)
+                    .then(|| result.arms[i].runs.iter().find(|r| !r.exit.passed()))
+                    .flatten()
+                    .map(|r| (r.index + 1, trial::reproduce(cfg, caps, f, &r.settings)));
                 Row {
                     name: f.name().into(),
                     change: f.change().into(),
-                    verdict: if result.stopped_early {
-                        Verdict::NotJudged
-                    } else {
-                        verdict::judge(c, threshold)
-                    },
+                    verdict,
                     counts: Some(c),
                     arm: Some(i),
+                    reproduce,
                 }
             }
             (None, Err(reason)) => Row {
@@ -68,6 +77,7 @@ pub fn judge_trial(
                 verdict: Verdict::NotTried(reason),
                 counts: None,
                 arm: None,
+                reproduce: None,
             },
             (None, Ok(())) if !cfg.factors.contains(&f) => Row {
                 name: f.name().into(),
@@ -75,6 +85,7 @@ pub fn judge_trial(
                 verdict: Verdict::NotTried("left out with --factors or --skip".into()),
                 counts: None,
                 arm: None,
+                reproduce: None,
             },
             (None, Ok(())) => continue,
         };
@@ -92,6 +103,7 @@ pub fn judge_trial(
             },
             counts: Some(c),
             arm: Some(i),
+            reproduce: None,
         });
     }
     Judgement {
@@ -326,6 +338,16 @@ pub fn render_text(cfg: &Config, j: &Judgement, result: &TrialResult) -> String 
                     let _ = writeln!(o, "  {line}");
                 }
             }
+            match &row.reproduce {
+                Some((run, Reproduce::Command(cmd))) => {
+                    let _ = writeln!(o, "  to repeat run {run} by hand, outside Flake Court:");
+                    let _ = writeln!(o, "    {}", printable(cmd));
+                }
+                Some((_, Reproduce::Note(note))) => {
+                    let _ = writeln!(o, "  to repeat it by hand: {note}");
+                }
+                None => {}
+            }
         }
     }
     // Group factors that share the same note, so the report stays short.
@@ -532,16 +554,28 @@ pub fn render_json(cfg: &Config, j: &Judgement, result: &TrialResult) -> String 
             ),
             None => "\"baseline_failed\": null, \"baseline_runs\": null, \"failed\": null, \"runs\": null, \"p_value\": null".into(),
         };
+        let reproduce = match &row.reproduce {
+            Some((run, Reproduce::Command(cmd))) => format!(
+                "{{\"run\": {run}, \"command\": {}, \"note\": null}}",
+                json_escape(cmd)
+            ),
+            Some((run, Reproduce::Note(note))) => format!(
+                "{{\"run\": {run}, \"command\": null, \"note\": {}}}",
+                json_escape(note)
+            ),
+            None => "null".into(),
+        };
         let _ = write!(
             o,
-            "    {{\"factor\": {}, \"change\": {}, \"verdict\": {}, {}, \"conviction_floor\": {}, \"runs_needed\": {}, \"not_tried_because\": {}}}",
+            "    {{\"factor\": {}, \"change\": {}, \"verdict\": {}, {}, \"conviction_floor\": {}, \"runs_needed\": {}, \"not_tried_because\": {}, \"reproduce\": {}}}",
             json_escape(&row.name),
             json_escape(&row.change),
             json_escape(row.verdict.label()),
             counts,
             json_opt_u64(floor),
             json_opt_u64(needed),
-            reason.map_or("null".into(), |r| json_escape(&r))
+            reason.map_or("null".into(), |r| json_escape(&r)),
+            reproduce
         );
         o.push_str(if i + 1 < j.rows.len() { ",\n" } else { "\n" });
     }
@@ -622,6 +656,7 @@ mod tests {
                     verdict: v.clone(),
                     counts: None,
                     arm: None,
+                    reproduce: None,
                 })
                 .collect(),
             stopped_early: false,
