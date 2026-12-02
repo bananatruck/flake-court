@@ -63,11 +63,12 @@ pub fn fisher_two_sided(a: u64, b: u64, c: u64, d: u64) -> f64 {
     // Relative tolerance so that tables equal in probability up to rounding count
     // as "at least as extreme", as in R.
     let cutoff = observed + 1e-7_f64.ln_1p();
-    let p: f64 = (lo..=hi)
-        .map(ln_p)
-        .filter(|&lp| lp <= cutoff)
-        .map(f64::exp)
-        .sum();
+    let extreme: Vec<f64> = (lo..=hi).map(ln_p).filter(|&lp| lp <= cutoff).collect();
+    // Every table counted: the probabilities of all tables sum to exactly 1.
+    if extreme.len() as u64 == hi - lo + 1 {
+        return 1.0;
+    }
+    let p: f64 = extreme.into_iter().map(f64::exp).sum();
     p.min(1.0)
 }
 
@@ -250,6 +251,15 @@ mod tests {
         let p = fisher_two_sided(0, 200, 200, 0);
         let want = 1.9426434495222363e-119;
         assert!(p > 0.0 && close(p, want, want * 1e-9), "{p} vs {want}");
+    }
+
+    #[test]
+    fn fisher_is_exactly_one_when_every_table_counts() {
+        // 15 of 40 against 16 of 40: the observed table is the most likely, so
+        // every table is at least as extreme and p is exactly 1, not a sum that
+        // rounds to 0.99999999999997.
+        assert_eq!(fisher_two_sided(15, 25, 16, 24), 1.0);
+        assert_eq!(fisher_two_sided(7, 13, 7, 13), 1.0);
     }
 
     #[test]
