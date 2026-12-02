@@ -508,6 +508,18 @@ mod tests {
     }
 
     #[test]
+    fn death_by_signal_is_a_failure_told_apart_from_an_exit_code() {
+        let d = scratch("signal");
+        let o = run(&spec(&["sh", "-c", "kill -SEGV $$"], &d));
+        assert_eq!(o.exit, Exit::Signal(libc::SIGSEGV));
+        assert!(!o.exit.passed());
+        assert_eq!(o.exit.describe(), "killed by signal 11");
+        // A shell that reports a signal through its own exit code is a code.
+        let o = run(&spec(&["sh", "-c", "exit 139"], &d));
+        assert_eq!(o.exit, Exit::Code(139));
+    }
+
+    #[test]
     fn missing_program_is_a_spawn_error() {
         let d = scratch("spawn");
         let o = run(&spec(&["/nonexistent/flake-court-test"], &d));
