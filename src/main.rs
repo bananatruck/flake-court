@@ -31,7 +31,7 @@ OPTIONS:
   --trial-seed N      seed for the factor values, to repeat a trial exactly
   --baseline-seed N   the fixed seed of the baseline arm (default 1)
   --seed-env NAME     also pass the seed in this environment variable
-  --copies N          copies running at once for the parallel factor (default 4)
+  --copies N          copies running at once for the parallel factor (2 to 64, default 4)
   --faketime-lib PATH a libfaketime-compatible library for the clock factor
   --cache-dir PATH    where compiled locales are kept
   --json PATH         write every run and verdict as JSON
@@ -46,6 +46,10 @@ EXIT STATUS:
   2    a usage error
   130  interrupted (Ctrl-C, SIGTERM or SIGHUP); the running test was stopped
 ";
+
+/// Most copies the parallel factor will run at once. More is a typo, not a
+/// trial: every run of the arm would start that many processes.
+const MAX_COPIES: u32 = 64;
 
 #[derive(Debug)]
 struct Cli {
@@ -159,8 +163,8 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             return Err("--factors and --skip leave no factor left to try".into());
         }
     }
-    if cli.copies < 2 {
-        return Err("--copies must be at least 2".into());
+    if !(2..=MAX_COPIES).contains(&cli.copies) {
+        return Err(format!("--copies must be between 2 and {MAX_COPIES}"));
     }
     Ok(cli)
 }
@@ -469,6 +473,13 @@ mod tests {
         assert!(parse_cli(&args(&["trial", "--factors", "weather"])).is_err());
         assert!(parse_cli(&args(&["trial", "--copies", "1"])).is_err());
         assert!(parse_cli(&args(&["trial", "--frobnicate"])).is_err());
+    }
+
+    #[test]
+    fn copies_are_bounded() {
+        assert!(parse_cli(&args(&["trial", "--copies", "64"])).is_ok());
+        let e = parse_cli(&args(&["trial", "--copies", "4000"])).unwrap_err();
+        assert_eq!(e, "--copies must be between 2 and 64");
     }
 
     #[test]

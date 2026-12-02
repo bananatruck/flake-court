@@ -105,7 +105,7 @@ flake-court probe [OPTIONS] [-- <command>]
   --trial-seed N      seed for the factor values, to repeat a trial exactly
   --baseline-seed N   the fixed seed of the baseline arm (default 1)
   --seed-env NAME     also pass the seed in this environment variable
-  --copies N          copies running at once for the parallel factor (default 4)
+  --copies N          copies running at once for the parallel factor (2 to 64, default 4)
   --faketime-lib PATH a libfaketime-compatible library for the clock factor
   --cache-dir PATH    where compiled locales are kept
   --json PATH         write every run and verdict as JSON
