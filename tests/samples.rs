@@ -115,9 +115,17 @@ fn month_end_sample_convicts_the_clock_with_a_fake_clock_library() {
         .arg(root().join("tests/fixtures/fake_clock.c"))
         .arg("-ldl")
         .status();
-    if !matches!(built, Ok(s) if s.success()) {
-        eprintln!("no C compiler; skipping the clock factor test");
-        return;
+    match built {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("no C compiler; skipping the clock factor test");
+            return;
+        }
+        // A compiler that rejects the fixture is a broken test, not a skip.
+        Err(e) => panic!("could not run cc: {e}"),
+        Ok(s) => assert!(
+            s.success(),
+            "cc could not build the fake clock fixture: {s}"
+        ),
     }
     let lib = lib.display().to_string();
     let t = trial(
