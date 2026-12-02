@@ -423,3 +423,48 @@ fn the_readme_documents_every_option_and_exit_status() {
     }
     assert!(readme.contains("Exit status: 0 when the trial finished"));
 }
+
+#[test]
+fn text_and_json_report_the_same_counts_and_verdicts() {
+    let t = trial(
+        "agree",
+        &["--runs", "6", "--factors", "seed,tz,tmp"],
+        &["python3", "samples/python/seed_dependent.py", "{seed}"],
+    );
+    let dir = scratch("agree-check");
+    let (json, text) = (dir.join("r.json"), dir.join("r.txt"));
+    std::fs::write(&json, &t.json).unwrap();
+    std::fs::write(&text, &t.text).unwrap();
+    // Every row of the table matches its JSON verdict, and the closing line is
+    // the JSON summary.
+    let check = r#"
+import json, re, sys
+r = json.load(open(sys.argv[1]))
+text = open(sys.argv[2]).read().splitlines()
+row = re.compile(r'^(.+?)\s+(\d+/\d+|-)\s+(\d+/\d+|-)\s+(\S+)\s+([A-Z][A-Z ]+[A-Z])')
+rows = {m[1]: m for m in map(row.match, text) if m}
+assert len(rows) == len(r['verdicts']) == 10, sorted(rows)
+for v in r['verdicts']:
+    m = rows[v['factor']]
+    if v['runs'] is None:
+        assert m[2] == '-' and m[3] == '-', (v, m.groups())
+    else:
+        assert m[2] == '%d/%d' % (v['baseline_failed'], v['baseline_runs']), (v, m.groups())
+        assert m[3] == '%d/%d' % (v['failed'], v['runs']), (v, m.groups())
+    assert m[5] == v['verdict'], (v, m.groups())
+arms = {a['name']: a for a in r['arms']}
+for v in r['verdicts']:
+    if v['runs'] is not None:
+        runs = arms[v['factor']]['runs']
+        assert v['failed'] == sum(not x['passed'] for x in runs), v
+        assert v['baseline_failed'] == sum(not x['passed'] for x in arms['baseline']['runs'])
+assert r['summary'] in text, r['summary']
+"#;
+    let ok = Command::new("python3")
+        .args(["-I", "-c", check])
+        .arg(&json)
+        .arg(&text)
+        .status()
+        .unwrap();
+    assert!(ok.success(), "{}\n{}", t.text, t.json);
+}
