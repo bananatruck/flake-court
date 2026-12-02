@@ -1,0 +1,250 @@
+//! Exact statistics for small pass/fail counts.
+//!
+//! Everything here works on whole run counts, so the tests are exact rather than
+//! normal approximations: the Fisher exact test for "does this factor change the
+//! failure rate", and Clopper-Pearson bounds for "how often does it fail".
+
+/// Natural log of n!, by direct summation. Counts in a trial are small (thousands
+/// at most), so the sum is exact to well within the tolerance the tests need.
+pub fn ln_factorial(n: u64) -> f64 {
+    (2..=n).map(|i| (i as f64).ln()).sum()
+}
+
+fn ln_choose(n: u64, k: u64) -> f64 {
+    ln_factorial(n) - ln_factorial(k) - ln_factorial(n - k)
+}
+
+/// Two-sided Fisher exact test on the 2x2 table
+///
+/// ```text
+///            failed   passed
+/// baseline     a        b
+/// factor       c        d
+/// ```
+///
+/// Returns the probability, with the margins fixed, of a table at least as
+/// unlikely as the observed one. This is the "sum of small p" definition that R's
+/// `fisher.test` and SciPy's `fisher_exact` use.
+pub fn fisher_two_sided(a: u64, b: u64, c: u64, d: u64) -> f64 {
+    let r1 = a + b;
+    let r2 = c + d;
+    let fails = a + c;
+    let n = r1 + r2;
+    if n == 0 {
+        return 1.0;
+    }
+    let ln_denominator = ln_choose(n, fails);
+    let ln_p = |x: u64| ln_choose(r1, x) + ln_choose(r2, fails - x) - ln_denominator;
+    let lo = fails.saturating_sub(r2);
+    let hi = r1.min(fails);
+    let observed = ln_p(a);
+    // Relative tolerance so that tables equal in probability up to rounding count
+    // as "at least as extreme", as in R.
+    let cutoff = observed + 1e-7_f64.ln_1p();
+    let p: f64 = (lo..=hi)
+        .map(ln_p)
+        .filter(|&lp| lp <= cutoff)
+        .map(f64::exp)
+        .sum();
+    p.min(1.0)
+}
+
+/// P(X <= k) for X ~ Binomial(n, p).
+pub fn binom_cdf(k: u64, n: u64, p: f64) -> f64 {
+    if k >= n {
+        return 1.0;
+    }
+    if p <= 0.0 {
+        return 1.0;
+    }
+    if p >= 1.0 {
+        return 0.0;
+    }
+    let (lp, lq) = (p.ln(), (1.0 - p).ln());
+    let s: f64 = (0..=k)
+        .map(|i| (ln_choose(n, i) + i as f64 * lp + (n - i) as f64 * lq).exp())
+        .sum();
+    s.min(1.0)
+}
+
+/// Exact (Clopper-Pearson) two-sided confidence interval for a failure rate,
+/// given `k` failures in `n` runs. `confidence` is for example 0.95.
+pub fn clopper_pearson(k: u64, n: u64, confidence: f64) -> (f64, f64) {
+    assert!(n > 0 && k <= n);
+    let tail = (1.0 - confidence) / 2.0;
+    let lower = if k == 0 {
+        0.0
+    } else {
+        // Smallest p with P(X >= k | p) >= tail, that is 1 - cdf(k - 1) = tail.
+        bisect(|p| 1.0 - binom_cdf(k - 1, n, p) - tail)
+    };
+    let upper = if k == n {
+        1.0
+    } else {
+        // Largest p with P(X <= k | p) >= tail.
+        bisect(|p| tail - binom_cdf(k, n, p))
+    };
+    (lower, upper)
+}
+
+/// Root of a function that is increasing on (0, 1), by bisection.
+fn bisect(f: impl Fn(f64) -> f64) -> f64 {
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    for _ in 0..200 {
+        let mid = (lo + hi) / 2.0;
+        if f(mid) < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo + hi) / 2.0
+}
+
+/// Smallest number of failures out of `arm_runs` with the factor that would be
+/// significant against the baseline at `threshold`, in the direction of more
+/// failures. `None` when no count would be.
+pub fn conviction_floor(
+    base_fail: u64,
+    base_runs: u64,
+    arm_runs: u64,
+    threshold: f64,
+) -> Option<u64> {
+    (0..=arm_runs).find(|&k| {
+        k * base_runs > base_fail * arm_runs
+            && fisher_two_sided(base_fail, base_runs - base_fail, k, arm_runs - k) < threshold
+    })
+}
+
+/// The smallest p-value any outcome of the factor arm could produce, given the
+/// baseline. If even this is not below the threshold, the trial cannot tell.
+pub fn best_possible_p(base_fail: u64, base_runs: u64, arm_runs: u64) -> f64 {
+    (0..=arm_runs)
+        .map(|k| fisher_two_sided(base_fail, base_runs - base_fail, k, arm_runs - k))
+        .fold(1.0, f64::min)
+}
+
+/// Runs per arm that would make the observed failure rates significant, if they
+/// held. `None` if they would not be within `cap` runs per arm.
+pub fn runs_needed(
+    base_fail: u64,
+    base_runs: u64,
+    arm_fail: u64,
+    arm_runs: u64,
+    threshold: f64,
+    cap: u64,
+) -> Option<u64> {
+    let rb = base_fail as f64 / base_runs as f64;
+    let ra = arm_fail as f64 / arm_runs as f64;
+    if (rb - ra).abs() < f64::EPSILON {
+        return None;
+    }
+    let start = base_runs.max(arm_runs);
+    let mut m = start;
+    while m <= cap {
+        let a = (rb * m as f64).round() as u64;
+        let c = (ra * m as f64).round() as u64;
+        if fisher_two_sided(a, m - a, c, m - c) < threshold {
+            return Some(m);
+        }
+        m = if m < 100 { m + 5 } else { m + m / 10 };
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f64, b: f64, tol: f64) -> bool {
+        (a - b).abs() <= tol
+    }
+
+    #[test]
+    fn ln_factorial_small_values() {
+        assert_eq!(ln_factorial(0), 0.0);
+        assert_eq!(ln_factorial(1), 0.0);
+        assert!(close(ln_factorial(5), 120f64.ln(), 1e-12));
+        assert!(close(ln_factorial(10), 3_628_800f64.ln(), 1e-10));
+    }
+
+    #[test]
+    fn fisher_lady_tasting_tea() {
+        // Fisher's own example: 3 of 4 right each way. Two-sided p = 34/70.
+        let p = fisher_two_sided(3, 1, 1, 3);
+        assert!(close(p, 34.0 / 70.0, 1e-12), "{p}");
+    }
+
+    #[test]
+    fn fisher_matches_exact_fractions() {
+        // Values computed exactly with Python's fractions module (see the test
+        // plan in SPEC.md): two-sided p for (0, 30, 15, 15) is
+        // 2 * C(30,15) * C(30,0) / C(60,15) = 2 * 155117520 / 53194089192720.
+        let p = fisher_two_sided(0, 30, 15, 15);
+        let expected = 2.0 * 155_117_520.0 / 53_194_089_192_720.0;
+        assert!(close(p, expected, 1e-15), "{p} vs {expected}");
+        // A symmetric table is the least extreme possible.
+        assert!(close(fisher_two_sided(5, 5, 5, 5), 1.0, 1e-12));
+        // All-zero failures: nothing to test.
+        assert!(close(fisher_two_sided(0, 30, 0, 30), 1.0, 1e-12));
+    }
+
+    #[test]
+    fn fisher_is_symmetric_in_rows() {
+        let p1 = fisher_two_sided(2, 28, 11, 19);
+        let p2 = fisher_two_sided(11, 19, 2, 28);
+        assert!(close(p1, p2, 1e-12));
+    }
+
+    #[test]
+    fn binomial_cdf_known_values() {
+        assert!(close(binom_cdf(0, 10, 0.5), 1.0 / 1024.0, 1e-15));
+        assert!(close(binom_cdf(5, 10, 0.5), 638.0 / 1024.0, 1e-12));
+        assert_eq!(binom_cdf(10, 10, 0.3), 1.0);
+    }
+
+    #[test]
+    fn clopper_pearson_zero_failures_has_closed_form() {
+        let (lo, hi) = clopper_pearson(0, 30, 0.95);
+        assert_eq!(lo, 0.0);
+        assert!(close(hi, 1.0 - 0.025f64.powf(1.0 / 30.0), 1e-9), "{hi}");
+    }
+
+    #[test]
+    fn clopper_pearson_all_failures_mirrors_zero() {
+        let (lo, hi) = clopper_pearson(30, 30, 0.95);
+        assert_eq!(hi, 1.0);
+        assert!(close(lo, 0.025f64.powf(1.0 / 30.0), 1e-9), "{lo}");
+    }
+
+    #[test]
+    fn clopper_pearson_textbook_value() {
+        // 5 of 20: the exact interval is 0.0866 to 0.4910 (standard tables).
+        let (lo, hi) = clopper_pearson(5, 20, 0.95);
+        assert!(close(lo, 0.0866, 5e-4), "{lo}");
+        assert!(close(hi, 0.4910, 5e-4), "{hi}");
+    }
+
+    #[test]
+    fn conviction_floor_is_the_first_significant_count() {
+        let t = 0.005;
+        let k = conviction_floor(0, 30, 30, t).unwrap();
+        assert!(fisher_two_sided(0, 30, k, 30 - k) < t);
+        assert!(fisher_two_sided(0, 30, k - 1, 31 - k) >= t);
+    }
+
+    #[test]
+    fn tiny_arms_cannot_convict() {
+        // Two runs each: the most lopsided result, 0 of 2 against 2 of 2, has
+        // p = 1/3, so no outcome could be significant at 0.05.
+        assert!(close(best_possible_p(0, 2, 2), 1.0 / 3.0, 1e-12));
+        assert_eq!(conviction_floor(0, 2, 2, 0.05), None);
+    }
+
+    #[test]
+    fn runs_needed_grows_for_small_differences() {
+        let big = runs_needed(0, 30, 3, 30, 0.005, 5000).unwrap();
+        assert!(big > 30);
+        assert_eq!(runs_needed(3, 30, 3, 30, 0.005, 5000), None);
+    }
+}
