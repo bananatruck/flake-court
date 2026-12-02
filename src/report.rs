@@ -187,10 +187,24 @@ fn evidence(f: Option<Factor>, arm: &ArmResult) -> Vec<String> {
             out.push("  | (no output)".into());
         }
         for line in t.lines() {
-            out.push(format!("  | {}", truncate(line, 110)));
+            out.push(format!("  | {}", printable(&truncate(line, 110))));
         }
     }
     out
+}
+
+/// Quoted test output with control characters (other than tab) shown as `\xNN`,
+/// so a test cannot recolour, clear or retitle the terminal through the report.
+fn printable(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch != '\t' && ch.is_control() {
+            let _ = write!(o, "\\x{:02x}", ch as u32);
+        } else {
+            o.push(ch);
+        }
+    }
+    o
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -617,6 +631,38 @@ mod tests {
         let j = judgement(&[("clock", why.clone()), ("network", why)], 0);
         let s = summary(&j);
         assert!(s.starts_with("VERDICT: no factor was tried"), "{s}");
+    }
+
+    #[test]
+    fn quoted_output_cannot_drive_the_terminal() {
+        use crate::trial::{Arm, RunRecord, Settings};
+        let dir = std::env::temp_dir().join(format!("fc-report-ctl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("output.log");
+        std::fs::write(
+            &log,
+            "\x1b[31mred\x1b[0m\ttab \x07bell \u{9b}2J caf\u{e9}\n",
+        )
+        .unwrap();
+        let arm = ArmResult {
+            arm: Arm {
+                name: "tz".into(),
+                factors: vec![Factor::Tz],
+            },
+            runs: vec![RunRecord {
+                index: 0,
+                settings: Settings::default(),
+                exit: runner::Exit::Code(1),
+                millis: 1,
+                log,
+            }],
+        };
+        let lines = evidence(None, &arm);
+        let quoted = lines.last().unwrap();
+        assert_eq!(
+            quoted,
+            "  | \\x1b[31mred\\x1b[0m\ttab \\x07bell \\x9b2J caf\u{e9}"
+        );
     }
 
     #[test]
