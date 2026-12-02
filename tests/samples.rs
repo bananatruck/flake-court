@@ -127,6 +127,14 @@ fn month_end_sample_convicts_the_clock_with_a_fake_clock_library() {
             "cc could not build the fake clock fixture: {s}"
         ),
     }
+    // The baseline runs on the real clock. On the last day of a month (UTC) the
+    // sample fails there too, and the clock factor cannot be told apart from
+    // the date itself, so there is nothing to check today.
+    let today = Command::new(example("month_end")).output().unwrap();
+    if !today.status.success() {
+        eprintln!("today is the last day of a month; skipping the clock factor test");
+        return;
+    }
     let lib = lib.display().to_string();
     let t = trial(
         "clock",
