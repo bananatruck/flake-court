@@ -4,11 +4,15 @@
 //! clean up anything the test left running, and its output goes to a log file
 //! that the report can quote from.
 
+use std::collections::VecDeque;
 use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -41,6 +45,11 @@ pub fn catch_interrupts() {
 pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
 }
+
+/// Most bytes of output kept per run: the end of the output, which the report
+/// quotes. Earlier output is dropped, so a test that floods its output cannot
+/// fill the disk.
+pub const LOG_CAP: usize = 1 << 20;
 
 /// How a run ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +101,7 @@ pub struct Running {
     pgid: i32,
     started: Instant,
     timeout: Duration,
+    output: OutputTail,
 }
 
 impl Running {
@@ -125,6 +135,7 @@ impl Running {
         };
         let duration = self.started.elapsed();
         kill_group(self.pgid);
+        self.output.finish();
         Outcome { exit, duration }
     }
 }
@@ -134,6 +145,7 @@ impl Running {
     pub fn kill(mut self) {
         kill_group(self.pgid);
         let _ = self.child.wait();
+        self.output.finish();
     }
 }
 
@@ -156,13 +168,15 @@ pub fn start(spec: &RunSpec) -> Result<Running, Outcome> {
     let Some((program, args)) = spec.argv.split_first() else {
         return Err(fail("empty command".into()));
     };
-    let log = File::create(&spec.log).map_err(|e| fail(format!("log file: {e}")))?;
-    let log2 = log.try_clone().map_err(|e| fail(e.to_string()))?;
+    // Check the log can be written before starting anything.
+    File::create(&spec.log).map_err(|e| fail(format!("log file: {e}")))?;
+    let (read_end, write_end) = pipe().map_err(|e| fail(format!("output pipe: {e}")))?;
+    let write_end2 = write_end.try_clone().map_err(|e| fail(e.to_string()))?;
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log2));
+        .stdout(Stdio::from(write_end))
+        .stderr(Stdio::from(write_end2));
     for k in &spec.remove_env {
         cmd.env_remove(k);
     }
@@ -187,7 +201,11 @@ pub fn start(spec: &RunSpec) -> Result<Running, Outcome> {
             Ok(())
         });
     }
-    match cmd.spawn() {
+    let spawned = cmd.spawn();
+    // The parent's copies of the write end must be closed, or the reader would
+    // never see the end of the output.
+    drop(cmd);
+    match spawned {
         Ok(child) => {
             let pgid = child.id() as i32;
             Ok(Running {
@@ -195,9 +213,76 @@ pub fn start(spec: &RunSpec) -> Result<Running, Outcome> {
                 pgid,
                 started,
                 timeout: spec.timeout,
+                output: OutputTail::start(read_end, spec.log.clone()),
             })
         }
         Err(e) => Err(fail(e.to_string())),
+    }
+}
+
+fn pipe() -> std::io::Result<(File, OwnedFd)> {
+    let mut fds = [0; 2];
+    // SAFETY: pipe2 writes two new descriptors into the array, which we own.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors were just created and are owned only here.
+    unsafe { Ok((File::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
+}
+
+/// The last `LOG_CAP` bytes of a run's output, read from a pipe by a thread so
+/// that a test which writes a lot can never block or fill the disk.
+struct OutputTail {
+    kept: Arc<Mutex<(VecDeque<u8>, u64)>>,
+    done: mpsc::Receiver<()>,
+    log: PathBuf,
+}
+
+impl OutputTail {
+    fn start(mut pipe: File, log: PathBuf) -> Self {
+        let kept = Arc::new(Mutex::new((VecDeque::new(), 0u64)));
+        let (tx, done) = mpsc::channel();
+        let shared = kept.clone();
+        thread::spawn(move || {
+            let mut buf = [0u8; 64 * 1024];
+            while let Ok(n) = pipe.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let mut k = shared.lock().unwrap_or_else(|e| e.into_inner());
+                k.0.extend(&buf[..n]);
+                let over = k.0.len().saturating_sub(LOG_CAP);
+                k.0.drain(..over);
+                k.1 += over as u64;
+            }
+            let _ = tx.send(());
+        });
+        OutputTail { kept, done, log }
+    }
+
+    /// Write the kept output to the log file. Waits briefly for the end of the
+    /// output: a process that left the run's group can hold the pipe open, and
+    /// then what has arrived so far is written.
+    fn finish(self) {
+        let _ = self.done.recv_timeout(Duration::from_secs(2));
+        let k = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        let (bytes, dropped) = (&k.0, k.1);
+        let Ok(mut f) = File::create(&self.log) else {
+            return;
+        };
+        let mut body: Vec<u8> = bytes.iter().copied().collect();
+        if dropped > 0 {
+            // Start at a line boundary, so the first kept line is whole.
+            let cut = body.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
+            let dropped = dropped + cut as u64;
+            body.drain(..cut);
+            let _ = writeln!(
+                f,
+                "[flake-court: dropped the first {dropped} bytes of output, kept the last {}]",
+                body.len()
+            );
+        }
+        let _ = f.write_all(&body);
     }
 }
 
@@ -376,6 +461,31 @@ mod tests {
         s.set_env.push(("FC_X".into(), "yes".into()));
         s.remove_env.push("HOME".into());
         assert_eq!(run(&s).exit, Exit::Code(0));
+    }
+
+    #[test]
+    fn huge_output_keeps_only_its_tail() {
+        // 40 MB of output: the run must finish (no pipe deadlock), keep at most
+        // LOG_CAP bytes on disk, and still show how the output ended.
+        let d = scratch("huge");
+        let s = spec(
+            &[
+                "sh",
+                "-c",
+                "head -c 40000000 /dev/zero | tr '\\0' x; echo; echo END; exit 4",
+            ],
+            &d,
+        );
+        assert_eq!(run(&s).exit, Exit::Code(4));
+        let size = std::fs::metadata(&s.log).unwrap().len();
+        assert!(size <= LOG_CAP as u64 + 200, "log is {size} bytes");
+        assert_eq!(tail(&s.log, 1), "END");
+        let text = std::fs::read_to_string(&s.log).unwrap();
+        assert!(
+            text.starts_with("[flake-court: dropped the first "),
+            "{}",
+            &text[..80]
+        );
     }
 
     #[test]

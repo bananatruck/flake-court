@@ -119,7 +119,7 @@ For a runner that shuffles by seed, pass the seed through: for example `-- cargo
 
 ## How it works
 
-- `src/runner.rs` starts each copy in its own process group with its output in a log file; at the end of the run, or on timeout, the whole group is killed, so a test cannot leave a server running into the next run.
+- `src/runner.rs` starts each copy in its own process group and reads its output through a pipe, keeping the last 1 MiB in a log file (earlier output is dropped, so a test that floods its output cannot fill the disk); at the end of the run, or on timeout, the whole group is killed, so a test cannot leave a server running into the next run.
   Because each run has its own group, Ctrl-C at the terminal reaches only Flake Court: it then kills the running test's group, removes the run directories (unless `--keep`), and exits with status 130 without a verdict.
   SIGTERM and SIGHUP do the same.
 - For the network factor the child calls `unshare(CLONE_NEWUSER | CLONE_NEWNET)` between fork and exec, maps its own user and group to themselves, and brings up loopback, so the test keeps its user id and loses every interface but `lo`.
