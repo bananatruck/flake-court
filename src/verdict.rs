@@ -180,6 +180,20 @@ mod tests {
     }
 
     #[test]
+    fn large_arms_are_judged_in_reasonable_time() {
+        // The report suggests run counts in the thousands ("--runs 3903"), so a
+        // trial of that size must be judgeable. Judging once took about 100 s per
+        // factor at 2000 runs per arm in a release build, because every log
+        // factorial was summed from scratch. The bound is loose on purpose: it
+        // catches that cost, not normal variation on a busy machine.
+        let started = std::time::Instant::now();
+        let v = judge(c(1000, 2000, 1030, 2000), 0.05 / 8.0);
+        assert!(matches!(v, Verdict::NotGuilty { .. }), "{v:?}");
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(20), "took {took:?}");
+    }
+
+    #[test]
     fn repetition_interval_covers_the_rate() {
         let r = repetition(3, 30).unwrap();
         assert!(r.low < 0.1 && r.high > 0.1);

@@ -4,10 +4,32 @@
 //! normal approximations: the Fisher exact test for "does this factor change the
 //! failure rate", and Clopper-Pearson bounds for "how often does it fail".
 
-/// Natural log of n!, by direct summation. Counts in a trial are small (thousands
-/// at most), so the sum is exact to well within the tolerance the tests need.
+use std::cell::RefCell;
+
+thread_local! {
+    /// `LN_FACT[n]` is ln(n!), extended on demand. The verdict rules evaluate
+    /// thousands of tables per factor, so recomputing each sum from scratch made
+    /// judging large arms take minutes.
+    static LN_FACT: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Natural log of n!, as the running sum of ln(i). Counts in a trial are run
+/// counts (thousands at most), so the sum is accurate to well within the
+/// tolerance the tests need.
 pub fn ln_factorial(n: u64) -> f64 {
-    (2..=n).map(|i| (i as f64).ln()).sum()
+    let n = usize::try_from(n).expect("run count fits in memory");
+    LN_FACT.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.is_empty() {
+            t.push(0.0);
+        }
+        while t.len() <= n {
+            let i = t.len();
+            let next = t[i - 1] + (i as f64).ln();
+            t.push(next);
+        }
+        t[n]
+    })
 }
 
 fn ln_choose(n: u64, k: u64) -> f64 {
@@ -166,6 +188,9 @@ mod tests {
         assert_eq!(ln_factorial(1), 0.0);
         assert!(close(ln_factorial(5), 120f64.ln(), 1e-12));
         assert!(close(ln_factorial(10), 3_628_800f64.ln(), 1e-10));
+        // Out of order and large: ln(10000!) from Python's math.lgamma(10001).
+        assert!(close(ln_factorial(10_000), 82_108.927_836_814_34, 1e-7));
+        assert!(close(ln_factorial(5), 120f64.ln(), 1e-12));
     }
 
     #[test]
