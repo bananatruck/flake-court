@@ -18,6 +18,7 @@ The test can be in any language: Flake Court only needs a shell command that run
 4. It runs a baseline arm (nothing varied) and one arm per factor, interleaved run by run so that drift in machine load hits every arm alike, then one arm with every available factor at once.
 5. It prints a table: for each factor, failures without it (the baseline) and with it, the two-sided Fisher exact p-value, and a verdict.
    Under each guilty factor it prints the evidence: the values that failed (seeds, time zones, locales, fake times) and the tail of the first failing run's output.
+   It also prints the first failing run as one copy-ready shell command (environment and command line) to run once by hand outside Flake Court, or, for a factor that is not an environment variable (cpu, parallel, tmp, network), one line on what that run needs.
 6. `--json report.json` writes every run with its settings, exit status and duration.
 
 ## Factors

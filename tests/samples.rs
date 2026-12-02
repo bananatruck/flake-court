@@ -518,3 +518,52 @@ fn evidence_for_a_factor_that_makes_the_test_pass_quotes_the_baseline() {
         t.text
     );
 }
+
+#[test]
+fn the_printed_line_repeats_the_failure_outside_flake_court() {
+    // For each convicted factor the report prints how to repeat the first
+    // failing run by hand. Run that line in a plain shell: it must fail, and
+    // the JSON must carry the same line.
+    for (factor, cmd) in [
+        (
+            "seed",
+            &["python3", "samples/python/seed_dependent.py", "{seed}"][..],
+        ),
+        (
+            "order",
+            &["python3", "samples/python/order_dependent.py", "{order}"][..],
+        ),
+        ("tz", &["python3", "samples/python/tz_snapshot.py"][..]),
+    ] {
+        let t = trial(
+            &format!("repro-{factor}"),
+            &["--runs", "20", "--factors", factor],
+            cmd,
+        );
+        t.assert_only_guilty(factor);
+        let mut lines = t.text.lines();
+        lines
+            .find(|l| l.trim_start().starts_with("to repeat run "))
+            .unwrap_or_else(|| panic!("no line to repeat the run\n{}", t.text));
+        let line = lines.next().unwrap().trim();
+        assert!(line.starts_with("env "), "{line}");
+        assert!(
+            t.json.contains(&format!(
+                "\"command\": \"{}\"",
+                line.replace('\\', "\\\\").replace('"', "\\\"")
+            )),
+            "{}",
+            t.json
+        );
+        let out = Command::new("sh")
+            .args(["-c", line])
+            .current_dir(root())
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "{factor}: {line} passed\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}

@@ -34,6 +34,8 @@ locale - GUILTY: non-C locales instead of LC_ALL=C
   by locale: de_DE.UTF-8: 15/15 failed; tr_TR.UTF-8: 15/15 failed
   first failing run: run 1, exit 1, output ends:
     | expected '1999.00 EUR', got '1999,00 EUR' (LC_ALL=de_DE.UTF-8)
+  to repeat run 1 by hand, outside Flake Court:
+    env -u LANGUAGE -u FAKETIME TZ=UTC LC_ALL=de_DE.UTF-8 LANG=de_DE.UTF-8 FLAKE_COURT_SEED=1 FLAKE_COURT_ORDER=forward LOCPATH=/root/.cache/flake-court/locales bash samples/shell/locale_decimal.sh
 
 VERDICT: guilty: locale.
 ```
@@ -71,6 +73,8 @@ A factor that is not available is reported as NOT TRIED with the reason, never a
 - If the first 10 runs of every arm fail, the test is broken rather than flaky, and the trial stops with the first failure's output; every factor that was compared is then NOT JUDGED.
 - A command that cannot be started (not found, not executable) is an error, not a failed run: the trial stops at once with exit status 1 and gives no verdict.
 - Under each guilty factor the report shows which values failed (seeds, time zones, locales, fake start times) and the end of the first failing run's output.
+- Under each guilty factor the report also prints the first failing run as one shell command, ready to copy: its environment (without the per-run `TMPDIR`, which is deleted after the trial) and its command line, to run once by hand outside Flake Court; `--json` carries the same line as `reproduce`.
+  The cpu, parallel, tmp and network factors are not environment variables, so for them the report says in one line what the run needs instead.
 - `--trial-seed N` repeats a trial with exactly the same factor values; `--json PATH` writes every run with its settings, exit status and duration.
 
 ## The samples
