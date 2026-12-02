@@ -345,20 +345,31 @@ fn run_trial(cli: &Cli, work: &Path) -> ExitCode {
         eprintln!("flake-court: give the test command after --\n\n{USAGE}");
         return ExitCode::from(2);
     }
-    // Open the JSON file before any run, so a mistyped path costs nothing.
+    // Open the JSON file before any run, so a mistyped path costs nothing. It is
+    // not truncated yet: a trial that ends without a verdict must leave an
+    // earlier report at that path as it was.
     let mut json_file = match &cli.json {
-        Some(path) => match std::fs::File::create(path) {
-            Ok(f) => Some((path, f)),
-            Err(e) => {
-                eprintln!("flake-court: cannot write {}: {e}", path.display());
-                return ExitCode::from(1);
+        Some(path) => {
+            let existed = path.exists();
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+            {
+                Ok(f) => Some((path, f, existed)),
+                Err(e) => {
+                    eprintln!("flake-court: cannot write {}: {e}", path.display());
+                    return ExitCode::from(1);
+                }
             }
-        },
+        }
         None => None,
     };
-    // A trial that ends without a verdict leaves no empty evidence file behind.
-    let discard_json = |f: &mut Option<(&PathBuf, std::fs::File)>| {
-        if let Some((path, _)) = f.take() {
+    // A trial that ends without a verdict leaves no empty evidence file behind,
+    // and removes only a file it created itself.
+    let discard_json = |f: &mut Option<(&PathBuf, std::fs::File, bool)>| {
+        if let Some((path, _, false)) = f.take() {
             let _ = std::fs::remove_file(path);
         }
     };
@@ -404,9 +415,12 @@ fn run_trial(cli: &Cli, work: &Path) -> ExitCode {
     };
     let judgement = report::judge_trial(&cfg, &caps, &result, cli.alpha);
     print!("{}", report::render_text(&cfg, &judgement, &result));
-    if let Some((path, mut file)) = json_file {
+    if let Some((path, mut file, _)) = json_file {
         let json = report::render_json(&cfg, &judgement, &result);
-        if let Err(e) = std::io::Write::write_all(&mut file, json.as_bytes()) {
+        let written = file
+            .set_len(0)
+            .and_then(|()| std::io::Write::write_all(&mut file, json.as_bytes()));
+        if let Err(e) = written {
             eprintln!("flake-court: cannot write {}: {e}", path.display());
             return ExitCode::from(1);
         }

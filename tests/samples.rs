@@ -567,3 +567,52 @@ fn the_printed_line_repeats_the_failure_outside_flake_court() {
         );
     }
 }
+
+#[test]
+fn a_trial_without_a_verdict_leaves_an_earlier_json_report_alone() {
+    // The JSON path is checked before any run. A trial that then ends without
+    // a verdict must not truncate or delete a report that was already there,
+    // for example the one from the previous trial.
+    let dir = scratch("json-keep");
+    let json = dir.join("report.json");
+    std::fs::write(&json, "{\"earlier\": true}\n").unwrap();
+    let out = Command::new(exe())
+        .args([
+            "trial",
+            "--quiet",
+            "--runs",
+            "3",
+            "--factors",
+            "tz",
+            "--json",
+        ])
+        .arg(&json)
+        .args(["--", "/nonexistent/flake-court-sample"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(&json).ok().as_deref(),
+        Some("{\"earlier\": true}\n")
+    );
+    // A trial that finishes replaces it with the new report, with nothing of
+    // the old one left over.
+    let out = Command::new(exe())
+        .args([
+            "trial",
+            "--quiet",
+            "--runs",
+            "3",
+            "--factors",
+            "tz",
+            "--json",
+        ])
+        .arg(&json)
+        .args(["--", "true"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = std::fs::read_to_string(&json).unwrap();
+    assert!(text.starts_with("{\n  \"tool\": \"flake-court\""), "{text}");
+    assert!(!text.contains("earlier"), "{text}");
+}
