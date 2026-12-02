@@ -4,6 +4,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# The evidence file is scratch: never overwrite one that is already there, and
+# remove ours however the script ends.
+if [ -e seed-trial.json ]; then
+  echo "demo.sh: seed-trial.json already exists here; move it away first" >&2
+  exit 1
+fi
+trap 'rm -f seed-trial.json' EXIT
+
 show() {
   printf '$ %s\n' "$*"
   "$@"
@@ -16,4 +24,3 @@ show ./target/release/flake-court trial --quiet --trial-seed 42 --json seed-tria
 show ./target/release/flake-court trial --quiet --trial-seed 42 -- bash samples/shell/locale_decimal.sh
 show ./target/release/flake-court trial --quiet --trial-seed 42 --runs 15 -- ./target/release/examples/port_clash
 show python3 -I submission/show-evidence.py seed-trial.json seed 3
-rm -f seed-trial.json
