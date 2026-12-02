@@ -34,6 +34,7 @@ Each factor arm is compared with the baseline by a two-sided Fisher exact test, 
 The verdicts are GUILTY, FAILS LESS WITH IT, NOT GUILTY (with the failure count that would have convicted), NOT ENOUGH RUNS TO TELL (with an estimate of the runs that would settle it), and NOT TRIED (with the reason).
 A test that never passes stops the trial early, and its factors are NOT JUDGED.
 Under each guilty factor the report names the values that failed (seeds, time zones, locales, fake times) and quotes the failing output.
+It also prints the first failing run as one copy-ready shell command, its environment and command line, so the developer can repeat the failure once by hand outside Flake Court; for a factor that is not an environment variable (CPU pressure, parallel copies, a shared temporary directory, no network) it says in one line what that run needs instead.
 `--json` records every run with its exact settings, and `--trial-seed` repeats a trial exactly.
 
 Everything is unprivileged: the network is cut by entering an unprivileged user and network namespace, locales that are not installed are compiled with `localedef` into a cache, and the fake clock uses libfaketime only if it is found.
@@ -45,6 +46,7 @@ The repository ships eight sample tests in shell, Python 3 and Rust, each flaky 
 
 Flake Court is a Rust command-line tool with one dependency, the `libc` crate.
 Each run starts in its own process group and is killed as a group at the end or on timeout, so nothing a test leaves running reaches the next run.
+A process that leaves the group with `setsid` is caught too: Flake Court is the child subreaper of everything it starts, and kills the orphans that carry the run's mark.
 For the network factor the child calls `unshare(CLONE_NEWUSER | CLONE_NEWNET)` between fork and exec, maps its own user to itself and brings up loopback, so the test keeps its user id and sees only `lo`.
 The statistics (Fisher exact test, binomial tails, Clopper-Pearson intervals) are written out in about 150 lines and tested against textbook and hand-computed values.
 The video is a terminal recording of `submission/demo.sh`, rendered to video with captions; no output in it was typed by hand.
@@ -78,10 +80,14 @@ Linux only.
 The clock factor needs libfaketime, which was not installed on the build machine; it was tested end to end with a minimal fake-clock library compiled from `tests/fixtures/fake_clock.c`, not with real libfaketime.
 The network factor needs unprivileged user namespaces, which some distributions restrict.
 
-### AI tools
+### How it was made
 
-AI coding agents built Flake Court, directed by Kesh: Claude (Opus 5.5 agents, with a Fable 5.2 planner).
+Flake Court was built by AI coding agents directed by the author; all of it was created on or after 2026-12-01, inside the event's build window, and it contains no pre-existing code.
 The agents wrote the specification, the code, the tests, the samples, the README, this text and the demo video from a terminal capture.
+
+### Third-party components
+
+The one dependency is the [`libc`](https://crates.io/crates/libc) crate (MIT or Apache-2.0), for the system calls behind process groups, namespaces and the child subreaper.
 
 ## Built with
 

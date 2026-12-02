@@ -177,12 +177,14 @@ Each item names the commit and the test that holds it in place.
 - A command that could not be started used to count as ten failed runs and a "broken" test; it is now an error with no verdict (`a_command_that_cannot_start_is_an_error_not_evidence`).
 - Ctrl-C used to leave the running test behind, because each run has its own process group; Flake Court now kills it and cleans up (`an_interrupt_stops_the_running_test_and_cleans_up`).
 - A baseline that always failed while one factor made the test pass ended with "no factor convicted"; the closing verdict now names that factor (`a_factor_that_makes_the_test_pass_is_named_in_the_verdict`).
+- A test that started a daemon with `setsid` left it running after the run, outside the process group that is killed; Flake Court is now the child subreaper and kills such orphans (commit `c8844f6`, `a_process_that_leaves_the_group_is_killed_after_the_run`).
+- The deadline sample's test once failed on a GitHub runner that missed the deadline in only 5 of 12 loaded runs; with 30 runs the exact chance of such a failure was still several percent on a shared two-core machine, so the test now uses 60 (commit `80236dc`, `deadline_sample_convicts_cpu_pressure`).
 
 ## Third-party parts
 
 | Part | Use | Licence |
 |---|---|---|
-| [`libc`](https://crates.io/crates/libc) crate | system calls (process groups, namespaces, `ioctl`) | MIT or Apache-2.0 |
+| [`libc`](https://crates.io/crates/libc) crate | system calls (process groups, namespaces, `ioctl`, `prctl`) | MIT or Apache-2.0 |
 | [`actions/checkout`](https://github.com/actions/checkout) | CI | MIT |
 | [`dtolnay/rust-toolchain`](https://github.com/dtolnay/rust-toolchain) | CI | MIT or Apache-2.0 |
 
