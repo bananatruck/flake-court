@@ -1,0 +1,232 @@
+//! End-to-end trials of the sample tests: each sample is flaky for one known
+//! reason, and the trial must convict that factor and no other.
+//!
+//! Factor values are fixed with --trial-seed, so these tests do not depend on
+//! luck for the deterministic samples. The port and deadline samples depend on
+//! real scheduling; their parameters leave a wide margin (see the comments).
+
+mod common;
+
+use common::{example, exe, root, scratch, trial};
+use std::process::Command;
+
+#[test]
+fn seed_sample_convicts_the_seed() {
+    let t = trial(
+        "seed",
+        &["--runs", "30"],
+        &["python3", "samples/python/seed_dependent.py", "{seed}"],
+    );
+    t.assert_only_guilty("seed");
+    assert!(t.text.contains("failing seeds: "), "{}", t.text);
+}
+
+#[test]
+fn order_sample_convicts_the_order() {
+    let t = trial(
+        "order",
+        &["--runs", "20"],
+        &["python3", "samples/python/order_dependent.py", "{order}"],
+    );
+    t.assert_only_guilty("order");
+    assert!(t.text.contains("did test_create run first?"), "{}", t.text);
+}
+
+#[test]
+fn tz_sample_convicts_the_time_zone() {
+    let t = trial(
+        "tz",
+        &["--runs", "20"],
+        &["python3", "samples/python/tz_snapshot.py"],
+    );
+    t.assert_only_guilty("tz");
+    assert!(t.text.contains("by TZ: <+14>-14: 5/5 failed"), "{}", t.text);
+}
+
+#[test]
+fn locale_sample_convicts_the_locale_when_one_is_available() {
+    let t = trial(
+        "locale",
+        &["--runs", "20"],
+        &["bash", "samples/shell/locale_decimal.sh"],
+    );
+    if t.verdict("locale") == "NOT TRIED" {
+        eprintln!("no non-C locale on this machine; skipping the conviction check");
+        return;
+    }
+    t.assert_only_guilty("locale");
+    assert!(t.text.contains("1999,00 EUR"), "{}", t.text);
+}
+
+#[test]
+fn tmp_sample_convicts_the_shared_temp_dir() {
+    let t = trial(
+        "tmp",
+        &["--runs", "20"],
+        &["sh", "samples/shell/tmp_leftover.sh"],
+    );
+    t.assert_only_guilty("tmp");
+    assert!(
+        t.text
+            .contains("first failure at run 2 in the shared TMPDIR"),
+        "{}",
+        t.text
+    );
+}
+
+#[test]
+fn port_sample_convicts_parallel_copies() {
+    // Each copy holds the port for at least 400 ms and the observed copy starts
+    // 50 ms after its siblings, so a collision is all but certain.
+    let t = trial(
+        "port",
+        &["--runs", "12", "--factors", "parallel,cpu,tmp,network,tz"],
+        &[&example("port_clash")],
+    );
+    t.assert_only_guilty("parallel");
+}
+
+#[test]
+fn month_end_sample_convicts_the_clock_with_a_fake_clock_library() {
+    let dir = scratch("clock-lib");
+    let lib = dir.join("fake_clock.so");
+    let built = Command::new("cc")
+        .args(["-shared", "-fPIC", "-O2", "-o"])
+        .arg(&lib)
+        .arg(root().join("tests/fixtures/fake_clock.c"))
+        .arg("-ldl")
+        .status();
+    if !matches!(built, Ok(s) if s.success()) {
+        eprintln!("no C compiler; skipping the clock factor test");
+        return;
+    }
+    let lib = lib.display().to_string();
+    let t = trial(
+        "clock",
+        &[
+            "--runs",
+            "12",
+            "--faketime-lib",
+            &lib,
+            "--factors",
+            "clock,tz,tmp,cpu",
+        ],
+        &[&example("month_end")],
+    );
+    t.assert_only_guilty("clock");
+    assert!(
+        t.text.contains("@2038-01-19 03:13:50: 0/3 failed"),
+        "{}",
+        t.text
+    );
+    assert!(
+        t.text.contains("@2027-01-31 23:59:50: 3/3 failed"),
+        "{}",
+        t.text
+    );
+}
+
+#[test]
+fn a_broken_test_stops_the_trial() {
+    let t = trial("broken", &["--runs", "30", "--factors", "tz"], &["false"]);
+    assert!(
+        t.text
+            .contains("STOPPED: the first 10 runs of every arm failed"),
+        "{}",
+        t.text
+    );
+    assert!(t.json.contains("\"stopped_early\": true"));
+}
+
+#[test]
+fn a_stable_test_is_acquitted_on_every_count() {
+    let t = trial(
+        "stable",
+        &["--runs", "15", "--factors", "tz,tmp,cpu"],
+        &["true"],
+    );
+    for f in ["tz", "tmp", "cpu", "all at once"] {
+        assert_eq!(t.verdict(f), "NOT GUILTY", "{}", t.text);
+    }
+    assert!(t
+        .text
+        .contains("VERDICT: no factor convicted and no failure with nothing varied"));
+}
+
+#[test]
+fn too_few_runs_cannot_tell() {
+    let t = trial(
+        "few",
+        &["--runs", "3", "--factors", "tz,tmp"],
+        &["python3", "samples/python/tz_snapshot.py"],
+    );
+    assert_eq!(t.verdict("tz"), "NOT ENOUGH RUNS TO TELL", "{}", t.text);
+    assert!(t.text.contains("use more --runs"), "{}", t.text);
+}
+
+#[test]
+fn the_network_factor_really_cuts_the_network() {
+    // Passes only when the run sees no interface but loopback, so with the
+    // factor it should fail less, never more.
+    let script = "test \"$(tail -n +3 /proc/net/dev | wc -l)\" -le 1";
+    let t = trial(
+        "network",
+        &["--runs", "10", "--factors", "network"],
+        &["sh", "-c", script],
+    );
+    match t.verdict("network").as_str() {
+        "NOT TRIED" => eprintln!("network factor unavailable here; nothing to check"),
+        // A machine with only loopback passes either way.
+        "NOT GUILTY" => assert!(t.json.contains("\"failed\": 0")),
+        v => assert_eq!(v, "FAILS LESS WITH IT", "{}", t.text),
+    }
+}
+
+#[test]
+fn json_report_is_valid_and_complete() {
+    let t = trial(
+        "json",
+        &["--runs", "4", "--factors", "seed,tz"],
+        &["python3", "samples/python/seed_dependent.py", "{seed}"],
+    );
+    let dir = scratch("json-check");
+    let p = dir.join("r.json");
+    std::fs::write(&p, &t.json).unwrap();
+    let check = "import json,sys; r=json.load(open(sys.argv[1])); \
+        assert r['runs_per_arm']==4; \
+        assert [a['name'] for a in r['arms']]==['baseline','seed','tz','all at once']; \
+        assert all(len(a['runs'])==4 for a in r['arms']); \
+        assert len(r['verdicts'])==10";
+    let ok = Command::new("python3")
+        .args(["-I", "-c", check])
+        .arg(&p)
+        .status()
+        .unwrap();
+    assert!(ok.success(), "{}", t.json);
+}
+
+#[test]
+fn probe_lists_every_factor() {
+    let out = Command::new(exe())
+        .args(["probe", "--", "t", "{seed}"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    for f in [
+        "seed", "order", "tz", "locale", "clock", "cpu", "parallel", "tmp", "network",
+    ] {
+        assert!(text.contains(&format!("  {f:<9} ")), "{f} missing\n{text}");
+    }
+    assert!(text.contains("order     no: the command has no {order} placeholder"));
+}
+
+#[test]
+fn usage_errors_exit_2() {
+    let out = Command::new(exe())
+        .args(["trial", "--runs", "zero", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let out = Command::new(exe()).args(["trial"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
