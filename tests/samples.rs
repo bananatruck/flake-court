@@ -375,3 +375,35 @@ fn an_unwritable_json_path_is_refused_before_any_run() {
         String::from_utf8_lossy(&out.stdout)
     );
 }
+
+#[test]
+fn the_readme_documents_every_option_and_exit_status() {
+    // The option list in the README is the one --help prints, line for line.
+    let help = Command::new(exe()).arg("--help").output().unwrap();
+    let help = String::from_utf8_lossy(&help.stdout).to_string();
+    let options = |text: &str, start: &str, end: &str| -> Vec<String> {
+        text.lines()
+            .skip_while(|l| !l.starts_with(start))
+            .skip(1)
+            .skip_while(|l| l.is_empty())
+            .take_while(|l| !l.starts_with(end) && !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let readme = std::fs::read_to_string(root().join("README.md")).unwrap();
+    let from_help = options(&help, "OPTIONS:", "FACTORS:");
+    let from_readme = options(&readme, "flake-court probe [OPTIONS]", "```");
+    assert!(from_help.len() > 10, "{help}");
+    assert_eq!(
+        from_readme, from_help,
+        "README usage block differs from --help"
+    );
+    for code in ["0", "1", "2", "130"] {
+        assert!(
+            help.lines()
+                .any(|l| l.trim_start().starts_with(&format!("{code} "))),
+            "--help does not explain exit status {code}"
+        );
+    }
+    assert!(readme.contains("Exit status: 0 when the trial finished"));
+}

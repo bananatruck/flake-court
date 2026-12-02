@@ -39,6 +39,12 @@ OPTIONS:
   --quiet             no progress line
 
 FACTORS: seed, order, tz, locale, clock, cpu, parallel, tmp, network
+
+EXIT STATUS:
+  0    the trial finished; the verdict is in the report, whatever it is
+  1    an error: the command could not be started, or a file could not be written
+  2    a usage error
+  130  interrupted (Ctrl-C, SIGTERM or SIGHUP); the running test was stopped
 ";
 
 #[derive(Debug)]

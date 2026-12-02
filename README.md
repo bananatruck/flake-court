@@ -113,6 +113,8 @@ flake-court probe [OPTIONS] [-- <command>]
   --quiet             no progress line
 ```
 
+Exit status: 0 when the trial finished, whatever the verdict (read the verdict from the report or from `--json`); 1 for an error, such as a command that could not be started or a file that could not be written; 2 for a usage error; 130 when interrupted.
+
 The command runs directly, not through a shell; use `sh -c '...'` for pipes or `&&`.
 Each run also gets `FLAKE_COURT_SEED` and `FLAKE_COURT_ORDER` in its environment.
 For a runner that shuffles by seed, pass the seed through: for example `-- cargo test my_test -- -Z unstable-options --shuffle-seed {seed}` on nightly, or `--seed-env PYTHONHASHSEED` for hash-order effects in Python.
