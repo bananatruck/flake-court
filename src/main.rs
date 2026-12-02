@@ -147,6 +147,13 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     if !(cli.alpha > 0.0 && cli.alpha < 1.0) {
         return Err("--alpha must be between 0 and 1".into());
     }
+    if let Some(name) = &cli.seed_env {
+        if name.is_empty() || name.contains(['=', '\0']) {
+            return Err(format!(
+                "--seed-env needs an environment variable name without '=', not {name:?}"
+            ));
+        }
+    }
     if let Some(only) = &cli.only {
         if only.iter().all(|f| cli.skip.contains(f)) {
             return Err("--factors and --skip leave no factor left to try".into());
@@ -462,6 +469,17 @@ mod tests {
         assert!(parse_cli(&args(&["trial", "--factors", "weather"])).is_err());
         assert!(parse_cli(&args(&["trial", "--copies", "1"])).is_err());
         assert!(parse_cli(&args(&["trial", "--frobnicate"])).is_err());
+    }
+
+    #[test]
+    fn a_seed_variable_must_be_a_usable_name() {
+        // An empty name or one with '=' would make the seed factor look
+        // available while the seed reaches no variable the test can read.
+        for bad in ["", "A=B", "A\0B"] {
+            let e = parse_cli(&args(&["trial", "--seed-env", bad])).unwrap_err();
+            assert!(e.contains("--seed-env"), "{bad:?}: {e}");
+        }
+        assert!(parse_cli(&args(&["trial", "--seed-env", "PYTHONHASHSEED"])).is_ok());
     }
 
     #[test]
