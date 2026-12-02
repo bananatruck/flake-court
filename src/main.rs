@@ -69,6 +69,17 @@ fn parse_factors(s: &str) -> Result<Vec<Factor>, String> {
         .collect()
 }
 
+/// A per-run time limit in seconds: finite, positive, and small enough to be a
+/// `Duration`.
+fn parse_timeout(s: &str) -> Result<Duration, String> {
+    let bad = || format!("--timeout must be a positive number of seconds, not {s:?}");
+    let secs: f64 = s.parse().map_err(|_| bad())?;
+    if secs.is_nan() || secs <= 0.0 {
+        return Err(bad());
+    }
+    Duration::try_from_secs_f64(secs).map_err(|_| bad())
+}
+
 fn parse_cli(args: &[String]) -> Result<Cli, String> {
     let mut it = args.iter();
     let command = it.next().cloned().ok_or("no command given")?;
@@ -111,7 +122,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             "--skip" => cli.skip = parse_factors(value(&mut it, a)?)?,
             "--no-combined" => cli.combined = false,
             "--alpha" => cli.alpha = num(value(&mut it, a)?, a)?,
-            "--timeout" => cli.timeout = Duration::from_secs_f64(num(value(&mut it, a)?, a)?),
+            "--timeout" => cli.timeout = parse_timeout(value(&mut it, a)?)?,
             "--trial-seed" => cli.trial_seed = Some(num(value(&mut it, a)?, a)?),
             "--baseline-seed" => cli.baseline_seed = num(value(&mut it, a)?, a)?,
             "--seed-env" => cli.seed_env = Some(value(&mut it, a)?.to_string()),
@@ -132,9 +143,6 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     }
     if cli.copies < 2 {
         return Err("--copies must be at least 2".into());
-    }
-    if cli.timeout.is_zero() {
-        return Err("--timeout must be positive".into());
     }
     Ok(cli)
 }
@@ -394,5 +402,18 @@ mod tests {
         assert!(parse_cli(&args(&["trial", "--factors", "weather"])).is_err());
         assert!(parse_cli(&args(&["trial", "--copies", "1"])).is_err());
         assert!(parse_cli(&args(&["trial", "--frobnicate"])).is_err());
+    }
+
+    #[test]
+    fn bad_timeouts_are_refused_not_a_panic() {
+        for bad in ["0", "-1", "nan", "inf", "1e30", "soon"] {
+            let e = parse_cli(&args(&["trial", "--timeout", bad])).unwrap_err();
+            assert!(
+                e.contains("--timeout must be a positive number"),
+                "{bad}: {e}"
+            );
+        }
+        let cli = parse_cli(&args(&["trial", "--timeout", "0.25"])).unwrap();
+        assert_eq!(cli.timeout, Duration::from_millis(250));
     }
 }
