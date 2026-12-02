@@ -171,6 +171,10 @@ fn a_broken_test_stops_the_trial() {
         t.text
     );
     assert!(t.json.contains("\"stopped_early\": true"));
+    // More runs would not help a test that never passes: the rows say the
+    // trial stopped, not that there were too few runs.
+    assert_eq!(t.verdict("tz"), "NOT JUDGED", "{}", t.text);
+    assert!(!t.text.contains("NOT ENOUGH RUNS"), "{}", t.text);
     assert!(
         t.text.contains("first failing run: run 1, exit 1"),
         "{}",

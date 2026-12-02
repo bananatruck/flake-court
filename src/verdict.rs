@@ -20,6 +20,9 @@ pub enum Verdict {
         runs_needed: Option<u64>,
     },
     NotTried(String),
+    /// The trial stopped early because nothing passed anywhere: the test looks
+    /// broken, and more runs would not change that.
+    NotJudged,
 }
 
 impl Verdict {
@@ -30,6 +33,7 @@ impl Verdict {
             Verdict::NotGuilty { .. } => "NOT GUILTY",
             Verdict::CannotTell { .. } => "NOT ENOUGH RUNS TO TELL",
             Verdict::NotTried(_) => "NOT TRIED",
+            Verdict::NotJudged => "NOT JUDGED",
         }
     }
 
@@ -208,9 +212,11 @@ mod tests {
             Verdict::NotGuilty { floor: None },
             Verdict::CannotTell { runs_needed: None },
             Verdict::NotTried(String::new()),
+            Verdict::NotJudged,
         ];
         let mut labels: Vec<&str> = all.iter().map(Verdict::label).collect();
+        labels.sort();
         labels.dedup();
-        assert_eq!(labels.len(), 5);
+        assert_eq!(labels.len(), 6);
     }
 }

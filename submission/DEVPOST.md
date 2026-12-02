@@ -32,6 +32,7 @@ Flake Court takes any command that runs one test (any language: it only needs th
 The arms are interleaved run by run, so a change in machine load hits all of them alike.
 Each factor arm is compared with the baseline by a two-sided Fisher exact test, at a significance level divided by the number of comparisons (Bonferroni).
 The verdicts are GUILTY, FAILS LESS WITH IT, NOT GUILTY (with the failure count that would have convicted), NOT ENOUGH RUNS TO TELL (with an estimate of the runs that would settle it), and NOT TRIED (with the reason).
+A test that never passes stops the trial early, and its factors are NOT JUDGED.
 Under each guilty factor the report names the values that failed (seeds, time zones, locales, fake times) and quotes the failing output.
 `--json` records every run with its exact settings, and `--trial-seed` repeats a trial exactly.
 

@@ -54,7 +54,7 @@ pub fn judge_trial(
                     name: f.name().into(),
                     change: f.change().into(),
                     verdict: if result.stopped_early {
-                        Verdict::CannotTell { runs_needed: None }
+                        Verdict::NotJudged
                     } else {
                         verdict::judge(c, threshold)
                     },
@@ -86,7 +86,7 @@ pub fn judge_trial(
             name: "all at once".into(),
             change: "every factor tried above, together".into(),
             verdict: if result.stopped_early {
-                Verdict::CannotTell { runs_needed: None }
+                Verdict::NotJudged
             } else {
                 verdict::judge(c, threshold)
             },
