@@ -328,8 +328,26 @@ fn run_trial(cli: &Cli, work: &Path) -> ExitCode {
         eprintln!("flake-court: give the test command after --\n\n{USAGE}");
         return ExitCode::from(2);
     }
+    // Open the JSON file before any run, so a mistyped path costs nothing.
+    let mut json_file = match &cli.json {
+        Some(path) => match std::fs::File::create(path) {
+            Ok(f) => Some((path, f)),
+            Err(e) => {
+                eprintln!("flake-court: cannot write {}: {e}", path.display());
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+    // A trial that ends without a verdict leaves no empty evidence file behind.
+    let discard_json = |f: &mut Option<(&PathBuf, std::fs::File)>| {
+        if let Some((path, _)) = f.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    };
     let caps = capabilities(cli, work);
     if runner::interrupted() {
+        discard_json(&mut json_file);
         return interrupted_exit(false);
     }
     let chosen = chosen_factors(cli, &caps);
@@ -358,16 +376,20 @@ fn run_trial(cli: &Cli, work: &Path) -> ExitCode {
     let result = match trial::run_trial(&cfg, &caps, &arms) {
         Ok(r) => r,
         Err(trial::Aborted::CannotStart(e)) => {
+            discard_json(&mut json_file);
             eprintln!("flake-court: {e}");
             return ExitCode::from(1);
         }
-        Err(trial::Aborted::Interrupted) => return interrupted_exit(cfg.progress),
+        Err(trial::Aborted::Interrupted) => {
+            discard_json(&mut json_file);
+            return interrupted_exit(cfg.progress);
+        }
     };
     let judgement = report::judge_trial(&cfg, &caps, &result, cli.alpha);
     print!("{}", report::render_text(&cfg, &judgement, &result));
-    if let Some(path) = &cli.json {
+    if let Some((path, mut file)) = json_file {
         let json = report::render_json(&cfg, &judgement, &result);
-        if let Err(e) = std::fs::write(path, json) {
+        if let Err(e) = std::io::Write::write_all(&mut file, json.as_bytes()) {
             eprintln!("flake-court: cannot write {}: {e}", path.display());
             return ExitCode::from(1);
         }

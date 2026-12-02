@@ -350,3 +350,28 @@ fn an_interrupt_stops_the_running_test_and_cleans_up() {
         .collect();
     assert!(left.is_empty(), "left behind in TMPDIR: {left:?}");
 }
+
+#[test]
+fn an_unwritable_json_path_is_refused_before_any_run() {
+    let dir = scratch("json-path");
+    let marker = dir.join("ran");
+    let _ = std::fs::remove_file(&marker);
+    let out = Command::new(exe())
+        .args(["trial", "--quiet", "--runs", "3", "--factors", "tz"])
+        .args(["--json", "/nonexistent/flake-court-dir/report.json", "--"])
+        .args(["sh", "-c", &format!("touch {}", marker.display())])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("cannot write /nonexistent/flake-court-dir/report.json"),
+        "{err}"
+    );
+    assert!(!marker.exists(), "the test ran before the path was checked");
+    assert!(
+        out.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
