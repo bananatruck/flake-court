@@ -468,3 +468,24 @@ assert r['summary'] in text, r['summary']
         .unwrap();
     assert!(ok.success(), "{}\n{}", t.text, t.json);
 }
+
+#[test]
+fn output_to_a_pipe_has_no_progress_line_or_escape_codes() {
+    // Without --quiet, the progress line is for a terminal only: in a pipe
+    // stderr stays empty and stdout is plain text.
+    let out = Command::new(exe())
+        .args(["trial", "--runs", "3", "--factors", "tz", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.stdout.contains(&0x1b), "escape code in piped output");
+    assert!(
+        !out.stdout.contains(&b'\r'),
+        "carriage return in piped output"
+    );
+}
