@@ -190,6 +190,44 @@ mod tests {
     }
 
     #[test]
+    fn fisher_matches_exact_fractions_on_edge_tables() {
+        // Each expected value is the exact two-sided p (sum of table
+        // probabilities no larger than the observed one, with R's 1e-7 relative
+        // tolerance), computed with Python's fractions and math.comb.
+        let cases: [((u64, u64, u64, u64), f64); 8] = [
+            // An empty baseline row: the margins fix the table, nothing to test.
+            ((0, 0, 3, 5), 1.0),
+            // No failures anywhere, and no passes anywhere.
+            ((0, 10, 0, 10), 1.0),
+            ((10, 0, 10, 0), 1.0),
+            // Equal rates.
+            ((7, 13, 7, 13), 1.0),
+            // The most lopsided table with these margins: 2 / C(10, 5).
+            ((0, 5, 5, 0), 0.007936507936507936),
+            ((1, 9, 9, 1), 0.001093333910671372),
+            ((2, 28, 11, 19), 0.010248938246969971),
+            // Large arms with rare failures.
+            ((3, 997, 20, 980), 0.0004552902785649925),
+        ];
+        for ((a, b, c, d), want) in cases {
+            let p = fisher_two_sided(a, b, c, d);
+            assert!(
+                close(p, want, want * 1e-9),
+                "({a}, {b}, {c}, {d}): {p} vs {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn fisher_does_not_overflow_where_factorials_would() {
+        // 400! is far beyond f64; the test works in logs. The two most lopsided
+        // tables are the only ones as extreme, so p = 2 / C(400, 200).
+        let p = fisher_two_sided(0, 200, 200, 0);
+        let want = 1.9426434495222363e-119;
+        assert!(p > 0.0 && close(p, want, want * 1e-9), "{p} vs {want}");
+    }
+
+    #[test]
     fn fisher_is_symmetric_in_rows() {
         let p1 = fisher_two_sided(2, 28, 11, 19);
         let p2 = fisher_two_sided(11, 19, 2, 28);
