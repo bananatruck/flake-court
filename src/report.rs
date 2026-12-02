@@ -225,13 +225,7 @@ pub fn render_text(cfg: &Config, j: &Judgement, result: &TrialResult) -> String 
         "{} runs per arm, arms interleaved run by run; trial seed {} (repeat with --trial-seed {})",
         cfg.runs, cfg.trial_seed, cfg.trial_seed
     );
-    let _ = writeln!(
-        o,
-        "Significance: {} / {} comparisons = {:.4} (Bonferroni), two-sided Fisher exact test",
-        cfg_alpha(j),
-        j.comparisons,
-        j.threshold
-    );
+    let _ = writeln!(o, "{}", significance_line(j));
     let _ = writeln!(o);
     if let Some(r) = &j.repetition {
         if j.stopped_early {
@@ -374,8 +368,20 @@ pub fn render_text(cfg: &Config, j: &Judgement, result: &TrialResult) -> String 
     o
 }
 
-fn cfg_alpha(j: &Judgement) -> String {
-    format!("{}", j.alpha)
+/// The threshold and how it was reached. With one comparison there is nothing
+/// to correct for, so no Bonferroni division is claimed.
+fn significance_line(j: &Judgement) -> String {
+    if j.comparisons == 1 {
+        format!(
+            "Significance: {} (one comparison, so no correction), two-sided Fisher exact test",
+            j.alpha
+        )
+    } else {
+        format!(
+            "Significance: {} / {} comparisons = {:.4} (Bonferroni), two-sided Fisher exact test",
+            j.alpha, j.comparisons, j.threshold
+        )
+    }
 }
 
 pub fn summary(j: &Judgement) -> String {
@@ -662,6 +668,21 @@ mod tests {
         assert_eq!(
             quoted,
             "  | \\x1b[31mred\\x1b[0m\ttab \\x07bell \\x9b2J caf\u{e9}"
+        );
+    }
+
+    #[test]
+    fn the_significance_line_claims_a_correction_only_when_there_is_one() {
+        let quiet = Verdict::NotGuilty { floor: None };
+        let one = judgement(&[("tz", quiet.clone())], 0);
+        assert_eq!(
+            significance_line(&one),
+            "Significance: 0.05 (one comparison, so no correction), two-sided Fisher exact test"
+        );
+        let two = judgement(&[("tz", quiet.clone()), ("tmp", quiet)], 0);
+        assert_eq!(
+            significance_line(&two),
+            "Significance: 0.05 / 2 comparisons = 0.0250 (Bonferroni), two-sided Fisher exact test"
         );
     }
 
