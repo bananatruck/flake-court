@@ -282,10 +282,16 @@ fn main() -> ExitCode {
         eprintln!("flake-court: cannot create {}: {e}", work.display());
         return ExitCode::from(1);
     }
+    runner::catch_interrupts();
     let code = match cli.command.as_str() {
         "probe" => {
-            print_probe(&capabilities(&cli, &work));
-            ExitCode::SUCCESS
+            let caps = capabilities(&cli, &work);
+            if runner::interrupted() {
+                interrupted_exit(false)
+            } else {
+                print_probe(&caps);
+                ExitCode::SUCCESS
+            }
         }
         "trial" => run_trial(&cli, &work),
         other => {
@@ -301,12 +307,26 @@ fn main() -> ExitCode {
     code
 }
 
+/// Exit status after SIGINT, SIGTERM or SIGHUP, as a shell reports Ctrl-C.
+const EXIT_INTERRUPTED: u8 = 130;
+
+fn interrupted_exit(progress: bool) -> ExitCode {
+    if progress {
+        eprintln!();
+    }
+    eprintln!("flake-court: interrupted; the running test was stopped and no verdict is given");
+    ExitCode::from(EXIT_INTERRUPTED)
+}
+
 fn run_trial(cli: &Cli, work: &Path) -> ExitCode {
     if cli.argv.is_empty() {
         eprintln!("flake-court: give the test command after --\n\n{USAGE}");
         return ExitCode::from(2);
     }
     let caps = capabilities(cli, work);
+    if runner::interrupted() {
+        return interrupted_exit(false);
+    }
     let chosen = chosen_factors(cli, &caps);
     let trial_seed = cli.trial_seed.unwrap_or_else(|| {
         let mut s = SystemTime::now()
@@ -332,10 +352,11 @@ fn run_trial(cli: &Cli, work: &Path) -> ExitCode {
     let arms = trial::plan_arms(&chosen, cli.combined);
     let result = match trial::run_trial(&cfg, &caps, &arms) {
         Ok(r) => r,
-        Err(e) => {
+        Err(trial::Aborted::CannotStart(e)) => {
             eprintln!("flake-court: {e}");
             return ExitCode::from(1);
         }
+        Err(trial::Aborted::Interrupted) => return interrupted_exit(cfg.progress),
     };
     let judgement = report::judge_trial(&cfg, &caps, &result, cli.alpha);
     print!("{}", report::render_text(&cfg, &judgement, &result));

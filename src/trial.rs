@@ -304,9 +304,18 @@ fn run_one(
     Ok((outcome.exit, outcome.duration.as_millis(), log))
 }
 
-/// Run every arm, interleaved. Err when a run could not be started, naming the
-/// arm and run: a command that never ran is not a failure of the test.
-pub fn run_trial(cfg: &Config, caps: &Capabilities, arms: &[Arm]) -> Result<TrialResult, String> {
+/// Why a trial ended without a result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Aborted {
+    /// A run could not be started; names the arm, the run and the reason.
+    CannotStart(String),
+    /// Flake Court was interrupted; the running copies have been killed.
+    Interrupted,
+}
+
+/// Run every arm, interleaved. A command that never ran is not a failure of the
+/// test, and an interrupted run is not one either: both end the trial.
+pub fn run_trial(cfg: &Config, caps: &Capabilities, arms: &[Arm]) -> Result<TrialResult, Aborted> {
     let mut results: Vec<ArmResult> = arms
         .iter()
         .map(|a| ArmResult {
@@ -323,15 +332,19 @@ pub fn run_trial(cfg: &Config, caps: &Capabilities, arms: &[Arm]) -> Result<Tria
             let s = settings_for(cfg, caps, arm, ai, index);
             let arm_dir = cfg.work_dir.join(format!("arm-{ai}"));
             let _ = std::fs::create_dir_all(&arm_dir);
-            let (exit, millis, log) = run_one(cfg, caps, &s, &arm_dir, index).map_err(|why| {
+            let run = run_one(cfg, caps, &s, &arm_dir, index);
+            if runner::interrupted() || matches!(run, Ok((Exit::Interrupted, _, _))) {
+                return Err(Aborted::Interrupted);
+            }
+            let (exit, millis, log) = run.map_err(|why| {
                 if cfg.progress {
                     eprintln!();
                 }
-                format!(
+                Aborted::CannotStart(format!(
                     "could not start the test command ({} arm, run {}): {why}",
                     arm.name,
                     index + 1
-                )
+                ))
             })?;
             results[ai].runs.push(RunRecord {
                 index,

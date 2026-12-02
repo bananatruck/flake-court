@@ -8,8 +8,39 @@ use std::fs::File;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Set by the signal handler on SIGINT, SIGTERM or SIGHUP.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_interrupt(_sig: libc::c_int) {
+    // An atomic store is async-signal-safe.
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+/// Catch SIGINT, SIGTERM and SIGHUP. Every run sits in its own process group,
+/// so Ctrl-C at the terminal reaches only Flake Court; the handler only records
+/// the signal, and the run that is waiting kills its group and the trial stops.
+pub fn catch_interrupts() {
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: installs a handler that only stores to an atomic; the
+        // sigaction struct is fully initialised before the call.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = libc::SA_RESTART;
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+/// Whether an interrupt has arrived since the handler was installed.
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
 
 /// How a run ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +48,8 @@ pub enum Exit {
     Code(i32),
     Signal(i32),
     Timeout,
+    /// Stopped because Flake Court itself was interrupted.
+    Interrupted,
     SpawnError(String),
 }
 
@@ -30,6 +63,7 @@ impl Exit {
             Exit::Code(c) => format!("exit {c}"),
             Exit::Signal(s) => format!("killed by signal {s}"),
             Exit::Timeout => "timed out".to_string(),
+            Exit::Interrupted => "interrupted".to_string(),
             Exit::SpawnError(e) => format!("could not start: {e}"),
         }
     }
@@ -74,6 +108,11 @@ impl Running {
                     };
                 }
                 Ok(None) => {
+                    if interrupted() {
+                        kill_group(self.pgid);
+                        let _ = self.child.wait();
+                        break Exit::Interrupted;
+                    }
                     if self.started.elapsed() >= self.timeout {
                         kill_group(self.pgid);
                         let _ = self.child.wait();

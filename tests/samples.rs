@@ -288,3 +288,65 @@ fn usage_errors_exit_2() {
     let out = Command::new(exe()).args(["trial"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
+
+/// True while `pid` is a live process (a zombie counts as gone).
+fn alive(pid: &str) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat
+            .rsplit(')')
+            .next()
+            .is_some_and(|rest| !rest.trim_start().starts_with('Z')),
+        Err(_) => false,
+    }
+}
+
+#[test]
+fn an_interrupt_stops_the_running_test_and_cleans_up() {
+    // Each run sits in its own process group, so Ctrl-C at the terminal reaches
+    // only flake-court; it must stop the test it started, remove its run
+    // directories and exit with 130.
+    let dir = scratch("interrupt");
+    let tmp = dir.join("tmp");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let pidfile = dir.join("test.pid");
+    let _ = std::fs::remove_file(&pidfile);
+    let script = format!("echo $$ > {}; exec sleep 30", pidfile.display());
+    let fc = Command::new(exe())
+        .args(["trial", "--quiet", "--runs", "5", "--factors", "tz", "--"])
+        .args(["sh", "-c", &script])
+        .env("TMPDIR", &tmp)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pid = String::new();
+    for _ in 0..1000 {
+        pid = std::fs::read_to_string(&pidfile).unwrap_or_default();
+        if pid.ends_with('\n') {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let pid = pid.trim().to_string();
+    assert!(!pid.is_empty(), "the test never started");
+    assert!(alive(&pid));
+    let sent = Command::new("kill")
+        .args(["-INT", &fc.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let out = fc.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(130), "{:?} {err}", out.status);
+    assert!(err.contains("interrupted"), "{err}");
+    assert!(
+        !alive(&pid),
+        "the test process {pid} outlived the interrupt"
+    );
+    let left: Vec<_> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "left behind in TMPDIR: {left:?}");
+}
