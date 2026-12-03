@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -247,20 +247,49 @@ fn pipe() -> std::io::Result<(File, OwnedFd)> {
 struct OutputTail {
     kept: Arc<Mutex<(VecDeque<u8>, u64)>>,
     done: mpsc::Receiver<()>,
+    stop: Arc<AtomicBool>,
+    reader: thread::JoinHandle<()>,
     log: PathBuf,
 }
+
+/// How long the reader waits for output before it looks at its stop flag.
+const READER_TICK_MS: libc::c_int = 100;
 
 impl OutputTail {
     fn start(mut pipe: File, log: PathBuf) -> Self {
         let kept = Arc::new(Mutex::new((VecDeque::new(), 0u64)));
         let (tx, done) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
         let shared = kept.clone();
-        thread::spawn(move || {
+        let stopped = stop.clone();
+        let reader = thread::spawn(move || {
             let mut buf = [0u8; 64 * 1024];
-            while let Ok(n) = pipe.read(&mut buf) {
-                if n == 0 {
+            let fd = pipe.as_raw_fd();
+            // Read only after poll says the pipe is readable, so the read never
+            // blocks and the stop flag is seen within one tick.
+            while !stopped.load(Ordering::SeqCst) {
+                let mut p = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: one pollfd for a descriptor this thread owns.
+                let ready = unsafe { libc::poll(&mut p, 1, READER_TICK_MS) };
+                if ready < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
                     break;
                 }
+                if ready == 0 {
+                    continue;
+                }
+                let n = match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
                 let mut k = shared.lock().unwrap_or_else(|e| e.into_inner());
                 k.0.extend(&buf[..n]);
                 let over = k.0.len().saturating_sub(LOG_CAP);
@@ -269,14 +298,23 @@ impl OutputTail {
             }
             let _ = tx.send(());
         });
-        OutputTail { kept, done, log }
+        OutputTail {
+            kept,
+            done,
+            stop,
+            reader,
+            log,
+        }
     }
 
     /// Write the kept output to the log file. Waits briefly for the end of the
     /// output: a process that left the run's group can hold the pipe open, and
-    /// then what has arrived so far is written.
+    /// then the reader is stopped, its end of the pipe closed, and what has
+    /// arrived so far is written.
     fn finish(self) {
         let _ = self.done.recv_timeout(Duration::from_secs(2));
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.reader.join();
         let k = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         let (bytes, dropped) = (&k.0, k.1);
         let Ok(mut f) = File::create(&self.log) else {
@@ -600,6 +638,28 @@ mod tests {
             assert!(!pid.is_empty());
             assert!(gone(pid), "setsid daemon {pid} outlived the run");
         }
+    }
+
+    #[test]
+    fn an_output_reader_held_open_by_an_escaped_process_is_stopped() {
+        // Here the test itself plays the escaped descendant that keeps the
+        // output pipe open. After the wait for the end of the output, the
+        // reader must be gone and the pipe closed, not left blocked holding a
+        // thread, a descriptor and up to LOG_CAP bytes.
+        let d = scratch("reader");
+        let (read, write) = pipe().unwrap();
+        let mut w = File::from(write);
+        w.write_all(b"kept\n").unwrap();
+        let started = Instant::now();
+        OutputTail::start(read, d.join("log")).finish();
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(tail(&d.join("log"), 1), "kept");
+        let e = w.write_all(b"more").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
     }
 
     #[test]
