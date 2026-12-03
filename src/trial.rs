@@ -407,7 +407,17 @@ fn run_one(
         thread::sleep(cfg.stagger);
     }
     let log = run_dir.join("output.log");
-    let outcome = runner::run(&spec_for(cfg, caps, s, &tmpdir, log.clone()));
+    // An observed copy that cannot start ends the run at once: its siblings
+    // are stopped rather than waited for.
+    let outcome = match runner::start(&spec_for(cfg, caps, s, &tmpdir, log.clone())) {
+        Ok(r) => r.wait(),
+        Err(o) => {
+            for sib in siblings {
+                sib.kill();
+            }
+            return Err(o.exit.describe());
+        }
+    };
     for sib in siblings {
         let _ = sib.wait();
     }
@@ -697,6 +707,42 @@ mod tests {
         for k in set {
             assert!(RESERVED_ENV.contains(&k), "{k} is set but not reserved");
         }
+    }
+
+    #[test]
+    fn an_observed_copy_that_cannot_start_stops_the_run_at_once() {
+        // The parallel sibling starts first, removes the script's execute bit
+        // and keeps running; the observed copy then cannot start. That must end
+        // the run at once, not after the sibling's timeout.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fc-trial-spawn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("t.sh");
+        std::fs::write(&script, "#!/bin/sh\nchmod -x \"$0\"\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut c = cfg();
+        c.argv = vec![script.display().to_string()];
+        c.copies = 2;
+        c.stagger = Duration::from_secs(1);
+        c.timeout = Duration::from_secs(20);
+        let arm = Arm {
+            name: "parallel".into(),
+            factors: vec![Factor::Parallel],
+        };
+        let s = settings_for(&c, &caps(), &arm, 1, 0);
+        assert_eq!(s.copies, 2);
+        let started = std::time::Instant::now();
+        let run = run_one(&c, &caps(), &s, &dir, 0);
+        assert!(
+            matches!(&run, Err(e) if e.starts_with("could not start")),
+            "{run:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
