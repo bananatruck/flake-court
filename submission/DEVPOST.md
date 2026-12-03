@@ -6,6 +6,19 @@ Video: https://youtu.be/euhZ-6rdkHc (recorded before the report printed the comm
 
 Put a flaky test on trial: rerun it under controlled changes and convict the factor that flips it, with an exact test as evidence.
 
+## The story
+
+Say it is Friday afternoon and Priya's merge goes red.
+One test failed, and on the rerun it passes.
+The usual fix is to rerun until green, or add a sleep.
+Next week the test fails again, and nobody knows why.
+Flake Court puts the test on trial: it changes one condition at a time, counts the failures, and convicts only what the numbers prove.
+In the demo, a Python test fails 10 of 30 runs with a new seed and none with a fixed one, so an exact test convicts the seed, and the report gives one command that repeats the failure by hand.
+A price script fails every run in German and Turkish locales, and a test on a fixed port fails only beside other copies.
+A factor it cannot try is reported as NOT TRIED, never as innocent.
+Flake Court runs on Linux only and judges one test command per trial; it does not yet find the flaky test in a suite.
+Next Friday, Priya gets a verdict with its evidence, not a guess.
+
 ## Description
 
 ### Check it in two minutes
