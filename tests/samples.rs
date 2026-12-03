@@ -616,3 +616,34 @@ fn a_trial_without_a_verdict_leaves_an_earlier_json_report_alone() {
     assert!(text.starts_with("{\n  \"tool\": \"flake-court\""), "{text}");
     assert!(!text.contains("earlier"), "{text}");
 }
+
+#[test]
+fn the_demo_script_leaves_a_dangling_evidence_symlink_alone() {
+    // demo.sh refuses to start when seed-trial.json is already there; a
+    // symlink to nothing is there too, and its exit trap must not remove it.
+    // A copy of the script in a scratch tree stops before any build.
+    let d = scratch("demo-symlink");
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("submission")).unwrap();
+    std::fs::copy(
+        root().join("submission/demo.sh"),
+        d.join("submission/demo.sh"),
+    )
+    .unwrap();
+    let link = d.join("seed-trial.json");
+    std::os::unix::fs::symlink(d.join("nowhere.json"), &link).unwrap();
+    let out = Command::new("bash")
+        .arg(d.join("submission/demo.sh"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("seed-trial.json already exists"),
+        "{out:?}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&link).is_ok(),
+        "the dangling symlink was removed"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
