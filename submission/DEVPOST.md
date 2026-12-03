@@ -1,6 +1,6 @@
 # Flake Court - Devpost submission text
 
-Video: https://youtu.be/euhZ-6rdkHc (recorded before the report printed the command that repeats a failing run by hand, so the video does not yet show that line).
+Video: https://youtu.be/9NisuEEYT7s
 
 ## Tagline
 
