@@ -122,6 +122,7 @@ Exit status: 0 when the trial finished, whatever the verdict (read the verdict f
 
 The command runs directly, not through a shell; use `sh -c '...'` for pipes or `&&`.
 Each run also gets `FLAKE_COURT_SEED` and `FLAKE_COURT_ORDER` in its environment, and `FLAKE_COURT_RUN`, a mark that tells the run's processes apart when they are cleaned up.
+`--seed-env` refuses the names Flake Court sets itself (`FLAKE_COURT_RUN`, `FLAKE_COURT_ORDER`, `TZ`, `LC_ALL`, `LANG`, `TMPDIR`, `TMP`, `TEMP`, `LOCPATH`, `LD_PRELOAD`, `FAKETIME`, `DONT_FAKE_MONOTONIC`), since the seed would replace that setting and a run would differ from what the report records for it.
 For a runner that shuffles by seed, pass the seed through: for example `-- cargo test my_test -- -Z unstable-options --shuffle-seed {seed}` on nightly, or `--seed-env PYTHONHASHSEED` for hash-order effects in Python.
 
 ## How it works

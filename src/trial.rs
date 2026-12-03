@@ -146,6 +146,26 @@ pub fn settings_for(
     }
 }
 
+/// Variables Flake Court sets in every run for its own purposes, which the
+/// seed variable must not be: setting the seed there would replace the run mark
+/// that cleanup looks for, or a factor's setting, so a run would differ from
+/// the settings recorded for it. `FLAKE_COURT_SEED` is not here: it holds the
+/// seed anyway.
+pub const RESERVED_ENV: [&str; 12] = [
+    runner::RUN_MARK,
+    "FLAKE_COURT_ORDER",
+    "TZ",
+    "LC_ALL",
+    "LANG",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "LOCPATH",
+    "LD_PRELOAD",
+    "FAKETIME",
+    "DONT_FAKE_MONOTONIC",
+];
+
 /// Turn settings into the command and environment of one copy.
 pub fn spec_for(
     cfg: &Config,
@@ -655,6 +675,27 @@ mod tests {
                 let got = run_line(shell, &format!("printf %s {q}"));
                 assert_eq!(got, w.as_bytes(), "{shell}: {q}");
             }
+        }
+    }
+
+    #[test]
+    fn every_variable_flake_court_sets_is_reserved() {
+        // With every factor on and a clock library, the names a run is given,
+        // apart from the seed variable, are the reserved ones.
+        let mut caps = caps();
+        caps.clock = Ok("/lib/fake.so".into());
+        let arm = Arm {
+            name: "all at once".into(),
+            factors: factors::ALL.to_vec(),
+        };
+        let c = cfg();
+        let s = settings_for(&c, &caps, &arm, 1, 0);
+        let spec = spec_for(&c, &caps, &s, Path::new("/tmp/x"), "/tmp/x/log".into());
+        let mut set: Vec<&str> = spec.set_env.iter().map(|(k, _)| k.as_str()).collect();
+        set.push(runner::RUN_MARK);
+        set.retain(|k| *k != "FLAKE_COURT_SEED" && Some(*k) != c.seed_env.as_deref());
+        for k in set {
+            assert!(RESERVED_ENV.contains(&k), "{k} is set but not reserved");
         }
     }
 

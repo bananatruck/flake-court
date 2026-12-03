@@ -300,7 +300,7 @@ impl OutputTail {
 
 /// Environment variable that marks every process of one run, so the processes
 /// that left the run's group can be told apart from other children.
-const RUN_MARK: &str = "FLAKE_COURT_RUN";
+pub const RUN_MARK: &str = "FLAKE_COURT_RUN";
 
 static RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
 

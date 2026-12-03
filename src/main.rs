@@ -161,6 +161,11 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                 "--seed-env needs an environment variable name without '=', not {name:?}"
             ));
         }
+        if trial::RESERVED_ENV.contains(&name.as_str()) {
+            return Err(format!(
+                "--seed-env cannot be {name}: Flake Court sets that variable itself"
+            ));
+        }
     }
     if let Some(only) = &cli.only {
         if only.iter().all(|f| cli.skip.contains(f)) {
@@ -548,6 +553,19 @@ mod tests {
             assert!(e.contains("--seed-env"), "{bad:?}: {e}");
         }
         assert!(parse_cli(&args(&["trial", "--seed-env", "PYTHONHASHSEED"])).is_ok());
+    }
+
+    #[test]
+    fn a_seed_variable_cannot_be_one_flake_court_sets_itself() {
+        // The seed would overwrite the run mark that cleanup looks for, or a
+        // factor's own setting, so a run would differ from its recorded settings.
+        for name in trial::RESERVED_ENV {
+            let e = parse_cli(&args(&["trial", "--seed-env", name])).unwrap_err();
+            assert!(e.contains("Flake Court sets"), "{name}: {e}");
+        }
+        assert!(trial::RESERVED_ENV.contains(&"FLAKE_COURT_RUN"));
+        // The seed variable Flake Court always sets holds the seed anyway.
+        assert!(parse_cli(&args(&["trial", "--seed-env", "FLAKE_COURT_SEED"])).is_ok());
     }
 
     #[test]
