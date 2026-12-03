@@ -74,6 +74,7 @@ A factor that is not available is reported as NOT TRIED with the reason, never a
 - A command that cannot be started (not found, not executable) is an error, not a failed run: the trial stops at once with exit status 1 and gives no verdict.
 - Under each guilty factor the report shows which values failed (seeds, time zones, locales, fake start times) and the end of the first failing run's output.
 - Under each guilty factor the report also prints the first failing run as one shell command, ready to copy: its environment (without the per-run `TMPDIR`, which is deleted after the trial) and its command line, to run once by hand outside Flake Court; `--json` carries the same line as `reproduce`.
+  Each word is quoted so that a paste gives the test exactly the same bytes; an argument with a control character other than a newline or tab is written as `$'...'` with octal escapes, which bash, zsh and ksh accept but older dash does not, so that nothing in it can drive the terminal.
   The cpu, parallel, tmp and network factors are not environment variables, so for them the report says in one line what the run needs instead.
 - `--trial-seed N` repeats a trial with exactly the same factor values; `--json PATH` writes every run with its settings, exit status and duration.
 

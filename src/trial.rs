@@ -256,14 +256,40 @@ pub fn reproduce(cfg: &Config, caps: &Capabilities, f: Factor, s: &Settings) -> 
     Reproduce::Command(words.join(" "))
 }
 
-/// A word for a POSIX shell: as it is when it has no special characters,
-/// otherwise in single quotes.
+/// A word for a POSIX shell that gives back exactly `w` when pasted, and holds
+/// no character that could drive a terminal: as it is when it has no special
+/// characters, otherwise in single quotes. Inside single quotes a newline or a
+/// tab is plain text, so a multiline script stays portable. Any other control
+/// character cannot be written there without printing it raw, so such a word
+/// is written in dollar-single-quotes with octal escapes instead (POSIX.1-2024
+/// section 2.2.4; bash, zsh and ksh have them, older dash does not).
 pub fn shell_quote(w: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@%+,=".contains(c);
+    let raw_ok = |c: char| !c.is_control() || c == '\n' || c == '\t';
     if !w.is_empty() && w.chars().all(plain) {
         w.to_string()
-    } else {
+    } else if w.chars().all(raw_ok) {
         format!("'{}'", w.replace('\'', "'\\''"))
+    } else {
+        let mut o = String::from("$'");
+        for c in w.chars() {
+            match c {
+                '\\' => o.push_str("\\\\"),
+                '\'' => o.push_str("\\'"),
+                '\n' => o.push_str("\\n"),
+                '\t' => o.push_str("\\t"),
+                // Three octal digits always: a following digit is never
+                // taken into the escape.
+                c if c.is_control() => {
+                    for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                        o.push_str(&format!("\\{b:03o}"));
+                    }
+                }
+                c => o.push(c),
+            }
+        }
+        o.push('\'');
+        o
     }
 }
 
@@ -599,6 +625,37 @@ mod tests {
             env.lines().any(|l| l == format!("MY SEED={}", s.seed)),
             "{line}\n{env}"
         );
+    }
+
+    #[test]
+    fn a_printed_word_gives_the_program_the_same_bytes_and_no_control_codes() {
+        // Pasted into a shell, each quoted word must give back exactly the
+        // argument, and the printed text must hold no control character that
+        // could drive the terminal (a newline or tab inside quotes is text).
+        let words = [
+            "a multiline\nsh -c script\n",
+            "tab\there",
+            "red \x1b[31m text \x1b[0m",
+            "bell\x07 and return\r",
+            "c1 \u{9b}2J caf\u{e9}",
+            "it's \\ $HOME \"q\" \x1b",
+        ];
+        for w in words {
+            let q = shell_quote(w);
+            assert!(
+                !q.chars().any(|c| c.is_control() && c != '\n' && c != '\t'),
+                "{q:?}"
+            );
+            let shells: &[&str] = if w.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+                &["bash"]
+            } else {
+                &["sh", "bash"]
+            };
+            for shell in shells {
+                let got = run_line(shell, &format!("printf %s {q}"));
+                assert_eq!(got, w.as_bytes(), "{shell}: {q}");
+            }
+        }
     }
 
     #[test]
