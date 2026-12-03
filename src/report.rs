@@ -466,11 +466,16 @@ pub fn summary(j: &Judgement) -> String {
             )
         };
     }
-    let combined_guilty = j
-        .rows
-        .iter()
-        .any(|r| r.name == "all at once" && r.verdict == Verdict::Guilty);
+    let combined = |v: Verdict| {
+        j.rows
+            .iter()
+            .any(|r| r.name == "all at once" && r.verdict == v)
+    };
+    let combined_guilty = combined(Verdict::Guilty);
     let base_flaky = j.repetition.as_ref().is_some_and(|r| r.failed > 0);
+    if single.is_empty() && combined(Verdict::FailsLess) {
+        return "VERDICT: no single factor convicted, but the test fails less with all of them at once: the baseline's settings together make it fail, so try pairs with --factors.".into();
+    }
     match (single.as_slice(), combined_guilty, base_flaky) {
         ([], true, _) => "VERDICT: no single factor convicted, but the test fails more with all of them at once: suspect an interaction, and try pairs with --factors.".into(),
         ([], false, true) => "VERDICT: no factor convicted. The test fails with nothing varied, so look inside the test (races, unseeded randomness, real time).".into(),
@@ -688,6 +693,40 @@ mod tests {
         assert_eq!(
             summary(&j),
             "VERDICT: guilty: tz. The test also fails less with: order."
+        );
+    }
+
+    #[test]
+    fn a_combined_arm_that_fails_less_is_named_in_the_verdict() {
+        // Baseline and every single factor fail often, but all of them at once
+        // fail significantly less: that is a finding, not "no factor convicted".
+        let quiet = Verdict::NotGuilty { floor: Some(9) };
+        let j = judgement(
+            &[
+                ("seed", quiet.clone()),
+                ("tz", quiet.clone()),
+                ("all at once", Verdict::FailsLess),
+            ],
+            20,
+        );
+        let s = summary(&j);
+        assert_eq!(
+            s,
+            "VERDICT: no single factor convicted, but the test fails less with all of them at once: the baseline's settings together make it fail, so try pairs with --factors."
+        );
+        // The interaction message for a combined conviction stays as it was.
+        let j = judgement(
+            &[
+                ("seed", quiet.clone()),
+                ("tz", quiet),
+                ("all at once", Verdict::Guilty),
+            ],
+            20,
+        );
+        assert!(
+            summary(&j).starts_with("VERDICT: no single factor convicted, but the test fails more with all of them at once"),
+            "{}",
+            summary(&j)
         );
     }
 
