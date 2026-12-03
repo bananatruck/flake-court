@@ -239,7 +239,11 @@ fn truncate(s: &str, n: usize) -> String {
 
 pub fn render_text(cfg: &Config, j: &Judgement, result: &TrialResult) -> String {
     let mut o = String::new();
-    let _ = writeln!(o, "FLAKE COURT - trial of: {}", cfg.argv.join(" "));
+    let _ = writeln!(
+        o,
+        "FLAKE COURT - trial of: {}",
+        printable(&cfg.argv.join(" "))
+    );
     let _ = writeln!(
         o,
         "{} runs per arm, arms interleaved run by run; trial seed {} (repeat with --trial-seed {})",
@@ -341,7 +345,10 @@ pub fn render_text(cfg: &Config, j: &Judgement, result: &TrialResult) -> String 
             match &row.reproduce {
                 Some((run, Reproduce::Command(cmd))) => {
                     let _ = writeln!(o, "  to repeat run {run} by hand, outside Flake Court:");
-                    let _ = writeln!(o, "    {}", printable(cmd));
+                    // Already quoted by trial::shell_quote, which writes no
+                    // control character but a newline or tab inside quotes;
+                    // escaping it again would change what a paste runs.
+                    let _ = writeln!(o, "    {cmd}");
                 }
                 Some((_, Reproduce::Note(note))) => {
                     let _ = writeln!(o, "  to repeat it by hand: {note}");
@@ -459,11 +466,16 @@ pub fn summary(j: &Judgement) -> String {
             )
         };
     }
-    let combined_guilty = j
-        .rows
-        .iter()
-        .any(|r| r.name == "all at once" && r.verdict == Verdict::Guilty);
+    let combined = |v: Verdict| {
+        j.rows
+            .iter()
+            .any(|r| r.name == "all at once" && r.verdict == v)
+    };
+    let combined_guilty = combined(Verdict::Guilty);
     let base_flaky = j.repetition.as_ref().is_some_and(|r| r.failed > 0);
+    if single.is_empty() && combined(Verdict::FailsLess) {
+        return "VERDICT: no single factor convicted, but the test fails less with all of them at once: the baseline's settings together make it fail, so try pairs with --factors.".into();
+    }
     match (single.as_slice(), combined_guilty, base_flaky) {
         ([], true, _) => "VERDICT: no single factor convicted, but the test fails more with all of them at once: suspect an interaction, and try pairs with --factors.".into(),
         ([], false, true) => "VERDICT: no factor convicted. The test fails with nothing varied, so look inside the test (races, unseeded randomness, real time).".into(),
@@ -685,6 +697,40 @@ mod tests {
     }
 
     #[test]
+    fn a_combined_arm_that_fails_less_is_named_in_the_verdict() {
+        // Baseline and every single factor fail often, but all of them at once
+        // fail significantly less: that is a finding, not "no factor convicted".
+        let quiet = Verdict::NotGuilty { floor: Some(9) };
+        let j = judgement(
+            &[
+                ("seed", quiet.clone()),
+                ("tz", quiet.clone()),
+                ("all at once", Verdict::FailsLess),
+            ],
+            20,
+        );
+        let s = summary(&j);
+        assert_eq!(
+            s,
+            "VERDICT: no single factor convicted, but the test fails less with all of them at once: the baseline's settings together make it fail, so try pairs with --factors."
+        );
+        // The interaction message for a combined conviction stays as it was.
+        let j = judgement(
+            &[
+                ("seed", quiet.clone()),
+                ("tz", quiet),
+                ("all at once", Verdict::Guilty),
+            ],
+            20,
+        );
+        assert!(
+            summary(&j).starts_with("VERDICT: no single factor convicted, but the test fails more with all of them at once"),
+            "{}",
+            summary(&j)
+        );
+    }
+
+    #[test]
     fn a_trial_with_no_factor_tried_does_not_claim_an_acquittal() {
         let why = Verdict::NotTried("not available here".into());
         let j = judgement(&[("clock", why.clone()), ("network", why)], 0);
@@ -767,6 +813,37 @@ mod tests {
             text.contains("all at once: the factor that makes the test pass did not show"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn the_command_to_repeat_a_run_is_printed_as_it_must_be_pasted() {
+        // The command is already quoted for the shell; escaping it again for
+        // the terminal would turn a newline in an argument into the text \x0a.
+        let cfg = crate::trial::Config {
+            argv: vec!["sh".into(), "-c".into(), "a\nb\x1b".into()],
+            runs: 30,
+            factors: vec![Factor::Tz],
+            timeout: std::time::Duration::from_secs(1),
+            trial_seed: 1,
+            baseline_seed: 1,
+            seed_env: None,
+            copies: 4,
+            stagger: std::time::Duration::from_millis(1),
+            hogs_per_core: 1,
+            work_dir: std::env::temp_dir(),
+            progress: false,
+        };
+        let result = TrialResult {
+            arms: vec![],
+            stopped_early: false,
+        };
+        let mut j = judgement(&[("tz", Verdict::Guilty)], 0);
+        let cmd = "env TZ=UTC sh -c 'a\nb'";
+        j.rows[0].reproduce = Some((1, Reproduce::Command(cmd.into())));
+        let text = render_text(&cfg, &j, &result);
+        assert!(text.contains(&format!("    {cmd}\n")), "{text}");
+        // Nothing raw from the arguments reaches the terminal elsewhere.
+        assert!(!text.contains('\x1b'), "{text}");
     }
 
     #[test]

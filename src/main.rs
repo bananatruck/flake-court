@@ -79,15 +79,19 @@ fn parse_factors(s: &str) -> Result<Vec<Factor>, String> {
         .collect()
 }
 
-/// A per-run time limit in seconds: finite, positive, and small enough to be a
-/// `Duration`.
+/// A per-run time limit in seconds: finite, positive, small enough to be a
+/// `Duration`, and not so small that it converts to a zero one.
 fn parse_timeout(s: &str) -> Result<Duration, String> {
     let bad = || format!("--timeout must be a positive number of seconds, not {s:?}");
     let secs: f64 = s.parse().map_err(|_| bad())?;
     if secs.is_nan() || secs <= 0.0 {
         return Err(bad());
     }
-    Duration::try_from_secs_f64(secs).map_err(|_| bad())
+    let limit = Duration::try_from_secs_f64(secs).map_err(|_| bad())?;
+    if limit.is_zero() {
+        return Err(bad());
+    }
+    Ok(limit)
 }
 
 fn parse_cli(args: &[String]) -> Result<Cli, String> {
@@ -155,6 +159,11 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         if name.is_empty() || name.contains(['=', '\0']) {
             return Err(format!(
                 "--seed-env needs an environment variable name without '=', not {name:?}"
+            ));
+        }
+        if trial::RESERVED_ENV.contains(&name.as_str()) {
+            return Err(format!(
+                "--seed-env cannot be {name}: Flake Court sets that variable itself"
             ));
         }
     }
@@ -333,11 +342,15 @@ fn main() -> ExitCode {
 const EXIT_INTERRUPTED: u8 = 130;
 
 fn interrupted_exit(progress: bool) -> ExitCode {
+    print_interrupted(progress);
+    ExitCode::from(EXIT_INTERRUPTED)
+}
+
+fn print_interrupted(progress: bool) {
     if progress {
         eprintln!();
     }
     eprintln!("flake-court: interrupted; the running test was stopped and no verdict is given");
-    ExitCode::from(EXIT_INTERRUPTED)
 }
 
 fn run_trial(cli: &Cli, work: &Path) -> ExitCode {
@@ -365,13 +378,6 @@ fn run_trial(cli: &Cli, work: &Path) -> ExitCode {
             }
         }
         None => None,
-    };
-    // A trial that ends without a verdict leaves no empty evidence file behind,
-    // and removes only a file it created itself.
-    let discard_json = |f: &mut Option<(&PathBuf, std::fs::File, bool)>| {
-        if let Some((path, _, false)) = f.take() {
-            let _ = std::fs::remove_file(path);
-        }
     };
     let caps = capabilities(cli, work);
     if runner::interrupted() {
@@ -413,19 +419,61 @@ fn run_trial(cli: &Cli, work: &Path) -> ExitCode {
             return interrupted_exit(cfg.progress);
         }
     };
-    let judgement = report::judge_trial(&cfg, &caps, &result, cli.alpha);
-    print!("{}", report::render_text(&cfg, &judgement, &result));
-    if let Some((path, mut file, _)) = json_file {
-        let json = report::render_json(&cfg, &judgement, &result);
+    ExitCode::from(publish(
+        &cfg,
+        &caps,
+        &result,
+        cli.alpha,
+        json_file,
+        runner::interrupted,
+    ))
+}
+
+/// The `--json` file opened before the trial: its path, the open file, and
+/// whether a file was already there.
+type JsonOut<'a> = (&'a PathBuf, std::fs::File, bool);
+
+/// A trial that ends without a verdict leaves no empty evidence file behind,
+/// and removes only a file it created itself.
+fn discard_json(f: &mut Option<JsonOut>) {
+    if let Some((path, _, false)) = f.take() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Judge the finished trial, then print the text report and write the JSON
+/// one. An interrupt that arrives while the reports are prepared still means
+/// no verdict: nothing is printed and an earlier JSON report is left as it was.
+/// Returns the exit status.
+fn publish(
+    cfg: &trial::Config,
+    caps: &Capabilities,
+    result: &trial::TrialResult,
+    alpha: f64,
+    mut json_file: Option<JsonOut>,
+    interrupted: impl Fn() -> bool,
+) -> u8 {
+    let judgement = report::judge_trial(cfg, caps, result, alpha);
+    let text = report::render_text(cfg, &judgement, result);
+    let json = json_file
+        .as_ref()
+        .map(|_| report::render_json(cfg, &judgement, result));
+    if interrupted() {
+        discard_json(&mut json_file);
+        print_interrupted(false);
+        return EXIT_INTERRUPTED;
+    }
+    print!("{text}");
+    if let (Some((path, mut file, _)), Some(json)) = (json_file, json) {
         let written = file
             .set_len(0)
             .and_then(|()| std::io::Write::write_all(&mut file, json.as_bytes()));
         if let Err(e) = written {
             eprintln!("flake-court: cannot write {}: {e}", path.display());
-            return ExitCode::from(1);
+            return 1;
         }
     }
-    ExitCode::SUCCESS
+    0
 }
 
 #[cfg(test)]
@@ -508,6 +556,19 @@ mod tests {
     }
 
     #[test]
+    fn a_seed_variable_cannot_be_one_flake_court_sets_itself() {
+        // The seed would overwrite the run mark that cleanup looks for, or a
+        // factor's own setting, so a run would differ from its recorded settings.
+        for name in trial::RESERVED_ENV {
+            let e = parse_cli(&args(&["trial", "--seed-env", name])).unwrap_err();
+            assert!(e.contains("Flake Court sets"), "{name}: {e}");
+        }
+        assert!(trial::RESERVED_ENV.contains(&"FLAKE_COURT_RUN"));
+        // The seed variable Flake Court always sets holds the seed anyway.
+        assert!(parse_cli(&args(&["trial", "--seed-env", "FLAKE_COURT_SEED"])).is_ok());
+    }
+
+    #[test]
     fn skipping_every_chosen_factor_is_refused() {
         let e = parse_cli(&args(&["trial", "--factors", "tz", "--skip", "tz"])).unwrap_err();
         assert!(e.contains("no factor left to try"), "{e}");
@@ -525,5 +586,97 @@ mod tests {
         }
         let cli = parse_cli(&args(&["trial", "--timeout", "0.25"])).unwrap();
         assert_eq!(cli.timeout, Duration::from_millis(250));
+    }
+
+    fn finished_trial() -> (trial::Config, Capabilities, trial::TrialResult) {
+        let cfg = trial::Config {
+            argv: args(&["t", "{seed}"]),
+            runs: 1,
+            factors: vec![Factor::Seed],
+            timeout: Duration::from_secs(1),
+            trial_seed: 1,
+            baseline_seed: 1,
+            seed_env: None,
+            copies: 2,
+            stagger: Duration::ZERO,
+            hogs_per_core: 1,
+            work_dir: std::env::temp_dir(),
+            progress: false,
+        };
+        let caps = Capabilities {
+            seed: Ok(()),
+            order: Err("no".into()),
+            locale: Err("no".into()),
+            clock: Err("no".into()),
+            network: Err("no".into()),
+        };
+        let arms = trial::plan_arms(&cfg.factors, false)
+            .into_iter()
+            .enumerate()
+            .map(|(ai, arm)| trial::ArmResult {
+                runs: vec![trial::RunRecord {
+                    index: 0,
+                    settings: trial::settings_for(&cfg, &caps, &arm, ai, 0),
+                    exit: runner::Exit::Code(0),
+                    millis: 1,
+                    log: PathBuf::new(),
+                }],
+                arm,
+            })
+            .collect();
+        let result = trial::TrialResult {
+            arms,
+            stopped_early: false,
+        };
+        (cfg, caps, result)
+    }
+
+    fn open_report(path: &PathBuf) -> JsonOut<'_> {
+        let existed = path.exists();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .unwrap();
+        (path, f, existed)
+    }
+
+    #[test]
+    fn an_interrupt_while_the_report_is_prepared_gives_no_verdict() {
+        let (cfg, caps, result) = finished_trial();
+        let dir = std::env::temp_dir().join(format!("fc-publish-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.json");
+        std::fs::write(&path, "earlier report").unwrap();
+        let code = publish(&cfg, &caps, &result, 0.05, Some(open_report(&path)), || {
+            true
+        });
+        assert_eq!(code, EXIT_INTERRUPTED);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "earlier report");
+        // Without the interrupt the same trial publishes its report.
+        let code = publish(&cfg, &caps, &result, 0.05, Some(open_report(&path)), || {
+            false
+        });
+        assert_eq!(code, 0);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"tool\": \"flake-court\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_timeout_too_small_to_represent_is_refused() {
+        // Positive, but below one nanosecond: it converts to a zero Duration,
+        // which would count every run as timed out at once.
+        for tiny in ["1e-20", "0.0000000001"] {
+            let e = parse_cli(&args(&["trial", "--timeout", tiny])).unwrap_err();
+            assert!(
+                e.contains("--timeout must be a positive number"),
+                "{tiny}: {e}"
+            );
+        }
+        let cli = parse_cli(&args(&["trial", "--timeout", "0.000000001"])).unwrap();
+        assert_eq!(cli.timeout, Duration::from_nanos(1));
     }
 }

@@ -146,6 +146,26 @@ pub fn settings_for(
     }
 }
 
+/// Variables Flake Court sets in every run for its own purposes, which the
+/// seed variable must not be: setting the seed there would replace the run mark
+/// that cleanup looks for, or a factor's setting, so a run would differ from
+/// the settings recorded for it. `FLAKE_COURT_SEED` is not here: it holds the
+/// seed anyway.
+pub const RESERVED_ENV: [&str; 12] = [
+    runner::RUN_MARK,
+    "FLAKE_COURT_ORDER",
+    "TZ",
+    "LC_ALL",
+    "LANG",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "LOCPATH",
+    "LD_PRELOAD",
+    "FAKETIME",
+    "DONT_FAKE_MONOTONIC",
+];
+
 /// Turn settings into the command and environment of one copy.
 pub fn spec_for(
     cfg: &Config,
@@ -248,21 +268,48 @@ pub fn reproduce(cfg: &Config, caps: &Capabilities, f: Factor, s: &Settings) -> 
     }
     for (k, v) in &spec.set_env {
         if !matches!(k.as_str(), "TMPDIR" | "TMP" | "TEMP") {
-            words.push(format!("{k}={}", shell_quote(v)));
+            // Quote the whole assignment: a name may need quoting too.
+            words.push(shell_quote(&format!("{k}={v}")));
         }
     }
     words.extend(spec.argv.iter().map(|a| shell_quote(a)));
     Reproduce::Command(words.join(" "))
 }
 
-/// A word for a POSIX shell: as it is when it has no special characters,
-/// otherwise in single quotes.
+/// A word for a POSIX shell that gives back exactly `w` when pasted, and holds
+/// no character that could drive a terminal: as it is when it has no special
+/// characters, otherwise in single quotes. Inside single quotes a newline or a
+/// tab is plain text, so a multiline script stays portable. Any other control
+/// character cannot be written there without printing it raw, so such a word
+/// is written in dollar-single-quotes with octal escapes instead (POSIX.1-2024
+/// section 2.2.4; bash, zsh and ksh have them, older dash does not).
 pub fn shell_quote(w: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@%+,=".contains(c);
+    let raw_ok = |c: char| !c.is_control() || c == '\n' || c == '\t';
     if !w.is_empty() && w.chars().all(plain) {
         w.to_string()
-    } else {
+    } else if w.chars().all(raw_ok) {
         format!("'{}'", w.replace('\'', "'\\''"))
+    } else {
+        let mut o = String::from("$'");
+        for c in w.chars() {
+            match c {
+                '\\' => o.push_str("\\\\"),
+                '\'' => o.push_str("\\'"),
+                '\n' => o.push_str("\\n"),
+                '\t' => o.push_str("\\t"),
+                // Three octal digits always: a following digit is never
+                // taken into the escape.
+                c if c.is_control() => {
+                    for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                        o.push_str(&format!("\\{b:03o}"));
+                    }
+                }
+                c => o.push(c),
+            }
+        }
+        o.push('\'');
+        o
     }
 }
 
@@ -360,7 +407,17 @@ fn run_one(
         thread::sleep(cfg.stagger);
     }
     let log = run_dir.join("output.log");
-    let outcome = runner::run(&spec_for(cfg, caps, s, &tmpdir, log.clone()));
+    // An observed copy that cannot start ends the run at once: its siblings
+    // are stopped rather than waited for.
+    let outcome = match runner::start(&spec_for(cfg, caps, s, &tmpdir, log.clone())) {
+        Ok(r) => r.wait(),
+        Err(o) => {
+            for sib in siblings {
+                sib.kill();
+            }
+            return Err(o.exit.describe());
+        }
+    };
     for sib in siblings {
         let _ = sib.wait();
     }
@@ -554,7 +611,7 @@ mod tests {
         };
         assert!(line.starts_with("env -u LANGUAGE "), "{line}");
         assert!(
-            line.contains(&format!(" TZ={} ", shell_quote(&s.tz))),
+            line.contains(&format!(" {} ", shell_quote(&format!("TZ={}", s.tz)))),
             "{line}"
         );
         assert!(line.contains(" PYTHONHASHSEED=1 "), "{line}");
@@ -566,6 +623,126 @@ mod tests {
             reproduce(&c, &caps(), Factor::Cpu, &cpu),
             Reproduce::Note(n) if n.starts_with("cpu cannot be set by an environment variable")
         ));
+    }
+
+    /// Run a printed command line in a shell and return what it wrote.
+    fn run_line(shell: &str, line: &str) -> Vec<u8> {
+        let out = std::process::Command::new(shell)
+            .args(["-c", line])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{line}: {out:?}");
+        out.stdout
+    }
+
+    #[test]
+    fn a_printed_assignment_sets_exactly_the_variable_flake_court_set() {
+        // A seed variable whose name has a space: the printed line must still
+        // pass it to env as one assignment, not run a program called "MY".
+        let mut c = cfg();
+        c.seed_env = Some("MY SEED".into());
+        c.argv = vec!["env".into()];
+        let arm = Arm {
+            name: "seed".into(),
+            factors: vec![Factor::Seed],
+        };
+        let s = settings_for(&c, &caps(), &arm, 1, 0);
+        let Reproduce::Command(line) = reproduce(&c, &caps(), Factor::Seed, &s) else {
+            panic!("seed is an environment variable");
+        };
+        let env = String::from_utf8(run_line("sh", &line)).unwrap();
+        assert!(
+            env.lines().any(|l| l == format!("MY SEED={}", s.seed)),
+            "{line}\n{env}"
+        );
+    }
+
+    #[test]
+    fn a_printed_word_gives_the_program_the_same_bytes_and_no_control_codes() {
+        // Pasted into a shell, each quoted word must give back exactly the
+        // argument, and the printed text must hold no control character that
+        // could drive the terminal (a newline or tab inside quotes is text).
+        let words = [
+            "a multiline\nsh -c script\n",
+            "tab\there",
+            "red \x1b[31m text \x1b[0m",
+            "bell\x07 and return\r",
+            "c1 \u{9b}2J caf\u{e9}",
+            "it's \\ $HOME \"q\" \x1b",
+        ];
+        for w in words {
+            let q = shell_quote(w);
+            assert!(
+                !q.chars().any(|c| c.is_control() && c != '\n' && c != '\t'),
+                "{q:?}"
+            );
+            let shells: &[&str] = if w.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+                &["bash"]
+            } else {
+                &["sh", "bash"]
+            };
+            for shell in shells {
+                let got = run_line(shell, &format!("printf %s {q}"));
+                assert_eq!(got, w.as_bytes(), "{shell}: {q}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_variable_flake_court_sets_is_reserved() {
+        // With every factor on and a clock library, the names a run is given,
+        // apart from the seed variable, are the reserved ones.
+        let mut caps = caps();
+        caps.clock = Ok("/lib/fake.so".into());
+        let arm = Arm {
+            name: "all at once".into(),
+            factors: factors::ALL.to_vec(),
+        };
+        let c = cfg();
+        let s = settings_for(&c, &caps, &arm, 1, 0);
+        let spec = spec_for(&c, &caps, &s, Path::new("/tmp/x"), "/tmp/x/log".into());
+        let mut set: Vec<&str> = spec.set_env.iter().map(|(k, _)| k.as_str()).collect();
+        set.push(runner::RUN_MARK);
+        set.retain(|k| *k != "FLAKE_COURT_SEED" && Some(*k) != c.seed_env.as_deref());
+        for k in set {
+            assert!(RESERVED_ENV.contains(&k), "{k} is set but not reserved");
+        }
+    }
+
+    #[test]
+    fn an_observed_copy_that_cannot_start_stops_the_run_at_once() {
+        // The parallel sibling starts first, removes the script's execute bit
+        // and keeps running; the observed copy then cannot start. That must end
+        // the run at once, not after the sibling's timeout.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fc-trial-spawn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("t.sh");
+        std::fs::write(&script, "#!/bin/sh\nchmod -x \"$0\"\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut c = cfg();
+        c.argv = vec![script.display().to_string()];
+        c.copies = 2;
+        c.stagger = Duration::from_secs(1);
+        c.timeout = Duration::from_secs(20);
+        let arm = Arm {
+            name: "parallel".into(),
+            factors: vec![Factor::Parallel],
+        };
+        let s = settings_for(&c, &caps(), &arm, 1, 0);
+        assert_eq!(s.copies, 2);
+        let started = std::time::Instant::now();
+        let run = run_one(&c, &caps(), &s, &dir, 0);
+        assert!(
+            matches!(&run, Err(e) if e.starts_with("could not start")),
+            "{run:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

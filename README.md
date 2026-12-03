@@ -74,6 +74,7 @@ A factor that is not available is reported as NOT TRIED with the reason, never a
 - A command that cannot be started (not found, not executable) is an error, not a failed run: the trial stops at once with exit status 1 and gives no verdict.
 - Under each guilty factor the report shows which values failed (seeds, time zones, locales, fake start times) and the end of the first failing run's output.
 - Under each guilty factor the report also prints the first failing run as one shell command, ready to copy: its environment (without the per-run `TMPDIR`, which is deleted after the trial) and its command line, to run once by hand outside Flake Court; `--json` carries the same line as `reproduce`.
+  Each word is quoted so that a paste gives the test exactly the same bytes; an argument with a control character other than a newline or tab is written as `$'...'` with octal escapes, which bash, zsh and ksh accept but older dash does not, so that nothing in it can drive the terminal.
   The cpu, parallel, tmp and network factors are not environment variables, so for them the report says in one line what the run needs instead.
 - `--trial-seed N` repeats a trial with exactly the same factor values; `--json PATH` writes every run with its settings, exit status and duration.
 
@@ -121,6 +122,7 @@ Exit status: 0 when the trial finished, whatever the verdict (read the verdict f
 
 The command runs directly, not through a shell; use `sh -c '...'` for pipes or `&&`.
 Each run also gets `FLAKE_COURT_SEED` and `FLAKE_COURT_ORDER` in its environment, and `FLAKE_COURT_RUN`, a mark that tells the run's processes apart when they are cleaned up.
+`--seed-env` refuses the names Flake Court sets itself (`FLAKE_COURT_RUN`, `FLAKE_COURT_ORDER`, `TZ`, `LC_ALL`, `LANG`, `TMPDIR`, `TMP`, `TEMP`, `LOCPATH`, `LD_PRELOAD`, `FAKETIME`, `DONT_FAKE_MONOTONIC`), since the seed would replace that setting and a run would differ from what the report records for it.
 For a runner that shuffles by seed, pass the seed through: for example `-- cargo test my_test -- -Z unstable-options --shuffle-seed {seed}` on nightly, or `--seed-env PYTHONHASHSEED` for hash-order effects in Python.
 
 ## How it works
@@ -150,7 +152,8 @@ For a runner that shuffles by seed, pass the seed through: for example `-- cargo
 - The baseline uses `LC_ALL=C` and `TZ=UTC`; a test that only passes in another locale or zone will show as broken or as FAILS LESS WITH IT.
 - A test that hangs costs `--timeout` seconds per run, in every arm.
 - A process that leaves the run's process group (for example a daemon started with `setsid`) is still killed at the end of the run: Flake Court is the child subreaper of everything it starts (`PR_SET_CHILD_SUBREAPER`), and kills the orphans that carry the run's `FLAKE_COURT_RUN` mark in their environment.
-  One that also clears its environment (exec with an empty one) escapes, and if it keeps the test's output open, each run waits up to 2 seconds more for the output to end.
+  Cleanup does not stop at a scan that finds none while a child of Flake Court is still exiting: that child's own children, which may carry the mark, are handed on only when it has finished exiting.
+  One that also clears its environment (exec with an empty one) escapes, and if it keeps the test's output open, each run waits up to 2 seconds more for the output to end; then Flake Court stops reading and closes its end of the pipe, so nothing is left waiting on that process, and its next write to the output fails (`SIGPIPE` or `EPIPE`).
 - Statistics: Bonferroni is conservative, and the "runs needed" estimate assumes the observed rates hold.
 - Factors can cancel each other in the combined arm (for example, each copy in its own network namespace has its own ports); the report says so when a single factor is guilty and the combined arm is not.
 

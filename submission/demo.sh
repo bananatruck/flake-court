@@ -4,9 +4,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# The evidence file is scratch: never overwrite one that is already there, and
-# remove ours however the script ends.
-if [ -e seed-trial.json ]; then
+# The evidence file is scratch: never overwrite one that is already there (a
+# symlink counts, even one that points nowhere), and remove ours however the
+# script ends.
+if [ -e seed-trial.json ] || [ -L seed-trial.json ]; then
   echo "demo.sh: seed-trial.json already exists here; move it away first" >&2
   exit 1
 fi
