@@ -248,7 +248,8 @@ pub fn reproduce(cfg: &Config, caps: &Capabilities, f: Factor, s: &Settings) -> 
     }
     for (k, v) in &spec.set_env {
         if !matches!(k.as_str(), "TMPDIR" | "TMP" | "TEMP") {
-            words.push(format!("{k}={}", shell_quote(v)));
+            // Quote the whole assignment: a name may need quoting too.
+            words.push(shell_quote(&format!("{k}={v}")));
         }
     }
     words.extend(spec.argv.iter().map(|a| shell_quote(a)));
@@ -554,7 +555,7 @@ mod tests {
         };
         assert!(line.starts_with("env -u LANGUAGE "), "{line}");
         assert!(
-            line.contains(&format!(" TZ={} ", shell_quote(&s.tz))),
+            line.contains(&format!(" {} ", shell_quote(&format!("TZ={}", s.tz)))),
             "{line}"
         );
         assert!(line.contains(" PYTHONHASHSEED=1 "), "{line}");
@@ -566,6 +567,38 @@ mod tests {
             reproduce(&c, &caps(), Factor::Cpu, &cpu),
             Reproduce::Note(n) if n.starts_with("cpu cannot be set by an environment variable")
         ));
+    }
+
+    /// Run a printed command line in a shell and return what it wrote.
+    fn run_line(shell: &str, line: &str) -> Vec<u8> {
+        let out = std::process::Command::new(shell)
+            .args(["-c", line])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{line}: {out:?}");
+        out.stdout
+    }
+
+    #[test]
+    fn a_printed_assignment_sets_exactly_the_variable_flake_court_set() {
+        // A seed variable whose name has a space: the printed line must still
+        // pass it to env as one assignment, not run a program called "MY".
+        let mut c = cfg();
+        c.seed_env = Some("MY SEED".into());
+        c.argv = vec!["env".into()];
+        let arm = Arm {
+            name: "seed".into(),
+            factors: vec![Factor::Seed],
+        };
+        let s = settings_for(&c, &caps(), &arm, 1, 0);
+        let Reproduce::Command(line) = reproduce(&c, &caps(), Factor::Seed, &s) else {
+            panic!("seed is an environment variable");
+        };
+        let env = String::from_utf8(run_line("sh", &line)).unwrap();
+        assert!(
+            env.lines().any(|l| l == format!("MY SEED={}", s.seed)),
+            "{line}\n{env}"
+        );
     }
 
     #[test]
