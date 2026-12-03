@@ -79,15 +79,19 @@ fn parse_factors(s: &str) -> Result<Vec<Factor>, String> {
         .collect()
 }
 
-/// A per-run time limit in seconds: finite, positive, and small enough to be a
-/// `Duration`.
+/// A per-run time limit in seconds: finite, positive, small enough to be a
+/// `Duration`, and not so small that it converts to a zero one.
 fn parse_timeout(s: &str) -> Result<Duration, String> {
     let bad = || format!("--timeout must be a positive number of seconds, not {s:?}");
     let secs: f64 = s.parse().map_err(|_| bad())?;
     if secs.is_nan() || secs <= 0.0 {
         return Err(bad());
     }
-    Duration::try_from_secs_f64(secs).map_err(|_| bad())
+    let limit = Duration::try_from_secs_f64(secs).map_err(|_| bad())?;
+    if limit.is_zero() {
+        return Err(bad());
+    }
+    Ok(limit)
 }
 
 fn parse_cli(args: &[String]) -> Result<Cli, String> {
@@ -525,5 +529,17 @@ mod tests {
         }
         let cli = parse_cli(&args(&["trial", "--timeout", "0.25"])).unwrap();
         assert_eq!(cli.timeout, Duration::from_millis(250));
+    }
+
+    #[test]
+    fn a_timeout_too_small_to_represent_is_refused() {
+        // Positive, but below one nanosecond: it converts to a zero Duration,
+        // which would count every run as timed out at once.
+        for tiny in ["1e-20", "0.0000000001"] {
+            let e = parse_cli(&args(&["trial", "--timeout", tiny])).unwrap_err();
+            assert!(e.contains("--timeout must be a positive number"), "{tiny}: {e}");
+        }
+        let cli = parse_cli(&args(&["trial", "--timeout", "0.000000001"])).unwrap();
+        assert_eq!(cli.timeout, Duration::from_nanos(1));
     }
 }
