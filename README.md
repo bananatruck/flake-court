@@ -152,6 +152,7 @@ For a runner that shuffles by seed, pass the seed through: for example `-- cargo
 - The baseline uses `LC_ALL=C` and `TZ=UTC`; a test that only passes in another locale or zone will show as broken or as FAILS LESS WITH IT.
 - A test that hangs costs `--timeout` seconds per run, in every arm.
 - A process that leaves the run's process group (for example a daemon started with `setsid`) is still killed at the end of the run: Flake Court is the child subreaper of everything it starts (`PR_SET_CHILD_SUBREAPER`), and kills the orphans that carry the run's `FLAKE_COURT_RUN` mark in their environment.
+  Cleanup does not stop at a scan that finds none while a child of Flake Court is still exiting: that child's own children, which may carry the mark, are handed on only when it has finished exiting.
   One that also clears its environment (exec with an empty one) escapes, and if it keeps the test's output open, each run waits up to 2 seconds more for the output to end; then Flake Court stops reading and closes its end of the pipe, so nothing is left waiting on that process, and its next write to the output fails (`SIGPIPE` or `EPIPE`).
 - Statistics: Bonferroni is conservative, and the "runs needed" estimate assumes the observed rates hold.
 - Factors can cancel each other in the combined arm (for example, each copy in its own network namespace has its own ports); the report says so when a single factor is guilty and the combined arm is not.

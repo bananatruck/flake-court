@@ -359,7 +359,10 @@ fn become_subreaper() {
 /// Kill and reap the processes of one run that outlived its process group:
 /// children of this process (reparented to it as subreaper) whose environment
 /// carries the run's mark. Repeats until none are left, since killing one can
-/// orphan its own children.
+/// orphan its own children. An empty scan is final only when no child is in
+/// the middle of exiting: such a child has already lost its environment, so it
+/// cannot be told apart, but its own children are handed to this process only
+/// when it becomes a zombie, and one of them may carry the mark.
 // limit: a leftover that cleared its environment (exec with an empty one), or
 // a platform without child subreapers, escapes this; a PID namespace per run
 // would catch both.
@@ -369,12 +372,24 @@ fn kill_leftovers(mark: &str) {
         // SAFETY: getpid cannot fail.
         let me = unsafe { libc::getpid() };
         let needle = format!("{RUN_MARK}={mark}");
-        for _ in 0..100 {
-            let left = marked_children(me, needle.as_bytes());
-            if left.is_empty() {
+        // Exiting takes microseconds; the bound only keeps a stuck exit from
+        // stalling the trial.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut rounds = 0;
+        loop {
+            let (marked, exiting) = scan_children(me, needle.as_bytes());
+            if marked.is_empty() {
+                if exiting == 0 || Instant::now() >= deadline {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            rounds += 1;
+            if rounds > 100 {
                 return;
             }
-            for pid in left {
+            for pid in marked {
                 // SAFETY: pid is a child of this process, so it cannot have
                 // been reaped and reused before this waitpid.
                 unsafe {
@@ -388,29 +403,75 @@ fn kill_leftovers(mark: &str) {
     let _ = mark;
 }
 
-/// Children of `parent` whose environment contains `needle`, from /proc.
+/// What one child of this process is, for the cleanup of one run.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn marked_children(parent: i32, needle: &[u8]) -> Vec<i32> {
+#[derive(Debug, PartialEq, Eq)]
+enum ChildKind {
+    /// Not a child, a zombie, or a child without the run's mark.
+    Other,
+    /// A live child that carries the run's mark.
+    Marked,
+    /// A child that has released its address space (so its environment reads
+    /// empty) but is not a zombie yet: its children are not handed on yet.
+    Exiting,
+}
+
+/// Classify the process whose `/proc/<pid>/stat` is `stat`; `environ` reads
+/// its environment and is called only when needed.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn child_kind(
+    stat: &str,
+    parent: i32,
+    environ: impl FnOnce() -> Option<Vec<u8>>,
+    needle: &[u8],
+) -> ChildKind {
+    // The fields after the command name, which is in parentheses and may
+    // itself contain spaces or parentheses: state, ppid, ... (proc(5)).
+    let fields: Vec<&str> = stat
+        .rsplit(')')
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    if fields.get(1).and_then(|p| p.parse::<i32>().ok()) != Some(parent) {
+        return ChildKind::Other;
+    }
+    // A zombie has already handed its children on.
+    if matches!(fields.first(), Some(&("Z" | "X" | "x"))) {
+        return ChildKind::Other;
+    }
+    // vsize, field 23 of stat, is 0 once the address space is gone.
+    if fields.get(20) == Some(&"0") {
+        return ChildKind::Exiting;
+    }
+    if environ().is_some_and(|env| env.split(|&b| b == 0).any(|kv| kv == needle)) {
+        ChildKind::Marked
+    } else {
+        ChildKind::Other
+    }
+}
+
+/// The children of `parent` whose environment contains `needle`, and how many
+/// children are exiting, from /proc.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn scan_children(parent: i32, needle: &[u8]) -> (Vec<i32>, usize) {
+    let mut marked = Vec::new();
+    let mut exiting = 0;
     let Ok(dir) = std::fs::read_dir("/proc") else {
-        return Vec::new();
+        return (marked, exiting);
     };
-    dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
-        .filter(|&pid| {
-            // The parent pid is the second field after the command name,
-            // which is in parentheses and may itself contain spaces.
-            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-                stat.rsplit(')')
-                    .next()
-                    .and_then(|rest| rest.split_whitespace().nth(1))
-                    .and_then(|ppid| ppid.parse::<i32>().ok())
-                    == Some(parent)
-            })
-        })
-        .filter(|&pid| {
-            std::fs::read(format!("/proc/{pid}/environ"))
-                .is_ok_and(|env| env.split(|&b| b == 0).any(|kv| kv == needle))
-        })
-        .collect()
+    for pid in dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok()) {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let environ = || std::fs::read(format!("/proc/{pid}/environ")).ok();
+        match child_kind(&stat, parent, environ, needle) {
+            ChildKind::Marked => marked.push(pid),
+            ChildKind::Exiting => exiting += 1,
+            ChildKind::Other => {}
+        }
+    }
+    (marked, exiting)
 }
 
 /// Run one copy to the end.
@@ -660,6 +721,75 @@ mod tests {
         assert_eq!(tail(&d.join("log"), 1), "kept");
         let e = w.write_all(b"more").unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    /// A /proc/<pid>/stat line with the given state, parent and vsize.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn stat_line(state: &str, ppid: i32, vsize: u64) -> String {
+        let mut f: Vec<String> = vec![state.into(), ppid.to_string()];
+        f.extend((5..23).map(|_| "0".to_string()));
+        f.push(vsize.to_string());
+        f.extend((24..53).map(|_| "0".to_string()));
+        format!("4242 (odd) name) {}", f.join(" "))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_child_that_is_exiting_keeps_the_cleanup_scan_going() {
+        // An exiting child reads with an empty environment and is not a zombie
+        // yet; a marked setsid child of it is still its own child, so an empty
+        // scan in that moment must not end the cleanup.
+        let needle = b"FLAKE_COURT_RUN=1-2";
+        let marked = || Some(b"A=1\0FLAKE_COURT_RUN=1-2\0".to_vec());
+        let empty = || Some(Vec::new());
+        assert_eq!(
+            child_kind(&stat_line("R", 7, 0), 7, empty, needle),
+            ChildKind::Exiting
+        );
+        assert_eq!(
+            child_kind(&stat_line("D", 7, 0), 7, empty, needle),
+            ChildKind::Exiting
+        );
+        // A zombie has handed its children on already.
+        assert_eq!(
+            child_kind(&stat_line("Z", 7, 0), 7, empty, needle),
+            ChildKind::Other
+        );
+        assert_eq!(
+            child_kind(&stat_line("S", 7, 4096), 7, marked, needle),
+            ChildKind::Marked
+        );
+        assert_eq!(
+            child_kind(&stat_line("S", 7, 4096), 7, empty, needle),
+            ChildKind::Other
+        );
+        // Not a child of this process: never looked at further.
+        assert_eq!(
+            child_kind(&stat_line("R", 8, 0), 7, marked, needle),
+            ChildKind::Other
+        );
+        assert_eq!(
+            child_kind(&stat_line("S", 8, 4096), 7, marked, needle),
+            ChildKind::Other
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn the_scan_sees_a_live_marked_child_and_the_stat_fields_it_reads() {
+        // This process's own stat: a live process with an address space.
+        let me = unsafe { libc::getpid() };
+        let ppid = unsafe { libc::getppid() };
+        let stat = std::fs::read_to_string(format!("/proc/{me}/stat")).unwrap();
+        let mine = || std::fs::read(format!("/proc/{me}/environ")).ok();
+        assert_eq!(
+            child_kind(&stat, ppid, mine, b"\0nothing"),
+            ChildKind::Other
+        );
+        assert_eq!(
+            child_kind(&stat, ppid, || Some(b"M=1\0".to_vec()), b"M=1"),
+            ChildKind::Marked
+        );
     }
 
     #[test]
