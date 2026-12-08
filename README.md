@@ -7,6 +7,8 @@ When the runs cannot settle a question, the verdict says "not enough runs to tel
 It works with a test in any language: all it needs is a command that exits 0 when the test passes.
 It needs no root, no containers and no network access, and it has one dependency (`libc`).
 
+Demo video, a captioned terminal recording of `submission/demo.sh`: https://youtu.be/9NisuEEYT7s
+
 ## Try it in two minutes
 
 On Linux with Rust and Python 3:
