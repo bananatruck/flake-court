@@ -647,3 +647,47 @@ fn the_demo_script_leaves_a_dangling_evidence_symlink_alone() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn a_relative_cache_dir_still_reaches_a_test_that_changes_directory() {
+    // Compiled locales are found through LOCPATH. Given as a relative path, it
+    // pointed nowhere once the test changed directory, so the locale factor
+    // ran every run in the C locale and acquitted itself.
+    let dir = scratch("relative-cache");
+    let _ = std::fs::remove_dir_all(dir.join("cache"));
+    let script = root().join("samples/shell/locale_decimal.sh");
+    let out = Command::new(exe())
+        .args(["trial", "--quiet", "--trial-seed", "42", "--runs", "10"])
+        .args(["--factors", "locale", "--cache-dir", "cache", "--json"])
+        .arg(dir.join("report.json"))
+        .args(["--", "sh", "-c", "cd / && exec bash \"$0\""])
+        .arg(&script)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    if !text.contains("compiled") && !dir.join("cache/locales").exists() {
+        eprintln!("no locale was compiled here; nothing to check");
+        return;
+    }
+    assert!(text.contains("VERDICT: guilty: locale."), "{text}");
+    assert!(text.contains(" LOCPATH=/"), "{text}");
+}
+
+#[test]
+fn a_relative_fake_clock_library_is_preloaded_by_its_absolute_path() {
+    // LD_PRELOAD with a relative path is looked up from the working directory
+    // of each program the test starts, so a test that changes directory would
+    // run on the real clock.
+    let dir = scratch("relative-lib");
+    std::fs::write(dir.join("fake.so"), b"").unwrap();
+    let out = Command::new(exe())
+        .args(["probe", "--faketime-lib", "fake.so"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let want = format!("  clock     yes ({}): ", dir.join("fake.so").display());
+    assert!(text.contains(&want), "{text}");
+}

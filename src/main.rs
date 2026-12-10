@@ -237,13 +237,20 @@ fn netprobe() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `p` as an absolute path. Paths that reach a run's environment (LOCPATH,
+/// LD_PRELOAD, TMPDIR) must not depend on its working directory: a test that
+/// changes directory would lose them and quietly run without the factor.
+fn absolute(p: PathBuf) -> PathBuf {
+    std::path::absolute(&p).unwrap_or(p)
+}
+
 fn capabilities(cli: &Cli, work: &Path) -> Capabilities {
-    let cache = cli.cache_dir.clone().unwrap_or_else(default_cache_dir);
+    let cache = absolute(cli.cache_dir.clone().unwrap_or_else(default_cache_dir));
     Capabilities {
         seed: factors::seed_capability(&cli.argv, cli.seed_env.as_deref()),
         order: factors::order_capability(&cli.argv),
         locale: factors::find_locales(&cache),
-        clock: factors::find_faketime(cli.faketime_lib.as_deref()),
+        clock: factors::find_faketime(cli.faketime_lib.as_deref()).map(absolute),
         network: probe_network(work),
     }
 }
@@ -308,7 +315,8 @@ fn main() -> ExitCode {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
-    let work = std::env::temp_dir().join(format!("flake-court-{}-{stamp}", std::process::id()));
+    let work =
+        absolute(std::env::temp_dir().join(format!("flake-court-{}-{stamp}", std::process::id())));
     if let Err(e) = std::fs::create_dir_all(&work) {
         eprintln!("flake-court: cannot create {}: {e}", work.display());
         return ExitCode::from(1);
