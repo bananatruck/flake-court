@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The demo shown in the video: build, then put three sample tests on trial.
+# The demo: build, then put three sample tests on trial. The video shows the seed trial.
 # Every command is echoed before it runs; nothing is typed by hand.
 set -euo pipefail
 cd "$(dirname "$0")/.."

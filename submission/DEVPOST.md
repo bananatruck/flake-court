@@ -1,6 +1,6 @@
 # Flake Court - Devpost submission text
 
-Video: https://youtu.be/9NisuEEYT7s
+Video: https://youtu.be/keWZehKCCd4 (1 minute 19 seconds, narrated, uploaded on 2026-12-10; it replaced the terminal recording of `submission/demo.sh` at https://youtu.be/9NisuEEYT7s)
 
 ## Tagline
 
@@ -25,7 +25,7 @@ Next Friday, Priya gets a verdict with its evidence, not a guess.
 
 On Linux with Rust and Python 3: `cargo build --release`, then `./target/release/flake-court trial -- bash samples/shell/locale_decimal.sh`.
 In about 7 to 15 seconds on a two-core machine it prints a verdict table: locale GUILTY (0 of 30 failures without it, 30 of 30 with it), every other factor NOT GUILTY, and the line of output that proves it (`expected '1999.00 EUR', got '1999,00 EUR'`).
-`bash submission/demo.sh` runs everything shown in the video.
+`bash submission/demo.sh` runs the seed trial the video shows, and the locale and port trials shown in the gallery.
 
 ### Inspiration
 
@@ -62,7 +62,8 @@ Each run starts in its own process group and is killed as a group at the end or 
 A process that leaves the group with `setsid` is caught too: Flake Court is the child subreaper of everything it starts, and kills the orphans that carry the run's mark.
 For the network factor the child calls `unshare(CLONE_NEWUSER | CLONE_NEWNET)` between fork and exec, maps its own user to itself and brings up loopback, so the test keeps its user id and sees only `lo`.
 The statistics (Fisher exact test, binomial tails, Clopper-Pearson intervals) are written out in about 150 lines and tested against textbook and hand-computed values.
-The video is a terminal recording of `submission/demo.sh`, rendered to video with captions; no output in it was typed by hand.
+The video's terminal panels are real output of the tool, captured from a run of `main` and drawn into the video with captions; no output in it was typed by hand.
+Its scenario is made up, and its narration is a synthetic voice made with ElevenLabs text to speech.
 
 ### Challenges we ran into
 
@@ -72,7 +73,7 @@ The video is a terminal recording of `submission/demo.sh`, rendered to video wit
 
 ### Accomplishments that we're proud of
 
-- Every sample is convicted for the right reason and the other factors are acquitted, in the test suite and in the video.
+- Every sample is convicted for the right reason and the other factors are acquitted, in the test suite; the video shows it for the seed sample.
 - Nothing needs root, and nothing is assumed: each factor is probed before it is used.
 - When the runs cannot decide, the tool says "not enough runs to tell" and estimates how many would.
 
@@ -96,7 +97,7 @@ The network factor needs unprivileged user namespaces, which some distributions 
 ### How it was made
 
 Flake Court was built by AI coding agents directed by the author; all of it was created on or after 2026-12-01, inside the event's build window, and it contains no pre-existing code.
-The agents wrote the specification, the code, the tests, the samples, the README, this text and the demo video from a terminal capture.
+The agents wrote the specification, the code, the tests, the samples, the README, this text and the demo video, whose terminal panels come from a terminal capture and whose voice comes from ElevenLabs text to speech.
 
 ### Third-party components
 
