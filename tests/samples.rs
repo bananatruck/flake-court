@@ -150,7 +150,7 @@ fn month_end_sample_convicts_the_clock_with_a_fake_clock_library() {
     );
     t.assert_only_guilty("clock");
     assert!(
-        t.text.contains("@2038-01-19 03:13:50: 0/3 failed"),
+        t.text.contains("@2038-01-19 03:13:58: 0/3 failed"),
         "{}",
         t.text
     );

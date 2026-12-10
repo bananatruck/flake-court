@@ -71,12 +71,13 @@ impl Factor {
 pub const TIME_ZONES: [&str; 4] = ["<+14>-14", "<-0330>3:30", "<+0545>-5:45", "<-11>11"];
 
 /// Start times for the fake clock, in libfaketime's "@" format (start at this
-/// time, then run normally). Each sits ten seconds before a calendar edge.
+/// time, then run normally). Each sits ten seconds before a calendar edge, or
+/// before 2038-01-19 03:14:08 UTC, where a signed 32-bit time_t overflows.
 pub const FAKE_TIMES: [&str; 4] = [
     "@2027-01-31 23:59:50",
     "@2028-02-29 23:59:50",
     "@2026-12-31 23:59:50",
-    "@2038-01-19 03:13:50",
+    "@2038-01-19 03:13:58",
 ];
 
 /// Locales worth trying, in order of preference: decimal comma, dotless i,
@@ -326,6 +327,39 @@ mod tests {
     #[test]
     fn explicit_faketime_path_must_exist() {
         assert!(find_faketime(Some(Path::new("/nonexistent/libfaketime.so.1"))).is_err());
+    }
+
+    /// Seconds since the epoch of a UTC "@YYYY-MM-DD HH:MM:SS" time, after
+    /// Howard Hinnant's days_from_civil.
+    fn epoch(spec: &str) -> i64 {
+        let n: Vec<i64> = spec
+            .trim_start_matches('@')
+            .split(['-', ' ', ':'])
+            .map(|x| x.parse().unwrap())
+            .collect();
+        let (y, m, d) = (n[0] - i64::from(n[1] <= 2), n[1], n[2]);
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        days * 86_400 + n[3] * 3600 + n[4] * 60 + n[5]
+    }
+
+    #[test]
+    fn every_fake_start_time_is_ten_seconds_before_its_edge() {
+        // The README promises ten seconds before a month end, a leap day, a
+        // year end and the 2038 edge, where a signed 32-bit time_t overflows.
+        assert_eq!(epoch("@1970-01-01 00:00:00"), 0);
+        let edges = [
+            epoch("@2027-02-01 00:00:00"),
+            epoch("@2028-03-01 00:00:00"),
+            epoch("@2027-01-01 00:00:00"),
+            1 << 31,
+        ];
+        for (start, edge) in FAKE_TIMES.iter().zip(edges) {
+            assert_eq!(epoch(start) + 10, edge, "{start}");
+        }
     }
 
     #[test]
