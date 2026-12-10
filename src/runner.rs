@@ -137,7 +137,7 @@ impl Running {
         };
         let duration = self.started.elapsed();
         kill_group(self.pgid);
-        kill_leftovers(&self.mark);
+        kill_leftovers(&self.mark, self.pgid);
         self.output.finish();
         Outcome { exit, duration }
     }
@@ -148,7 +148,7 @@ impl Running {
     pub fn kill(mut self) {
         kill_group(self.pgid);
         let _ = self.child.wait();
-        kill_leftovers(&self.mark);
+        kill_leftovers(&self.mark, self.pgid);
         self.output.finish();
     }
 }
@@ -362,11 +362,14 @@ fn become_subreaper() {
 /// orphan its own children. An empty scan is final only when no child is in
 /// the middle of exiting: such a child has already lost its environment, so it
 /// cannot be told apart, but its own children are handed to this process only
-/// when it becomes a zombie, and one of them may carry the mark.
+/// when it becomes a zombie, and one of them may carry the mark. Members of
+/// the run's group `group` that were handed to this process and then killed
+/// with the group are reaped too, or each would stay a zombie until the trial
+/// ends.
 // limit: a leftover that cleared its environment (exec with an empty one), or
 // a platform without child subreapers, escapes this; a PID namespace per run
 // would catch both.
-fn kill_leftovers(mark: &str) {
+fn kill_leftovers(mark: &str, group: i32) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         // SAFETY: getpid cannot fail.
@@ -377,7 +380,15 @@ fn kill_leftovers(mark: &str) {
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut rounds = 0;
         loop {
-            let (marked, exiting) = scan_children(me, needle.as_bytes());
+            let (marked, exiting, killed) = scan_children(me, group, needle.as_bytes());
+            for pid in killed {
+                // SAFETY: pid is a zombie child of this process that no
+                // `Child` handle waits for (it is not a group leader), so it
+                // cannot have been reaped and reused before this waitpid.
+                unsafe {
+                    libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG);
+                }
+            }
             if marked.is_empty() {
                 if exiting == 0 || Instant::now() >= deadline {
                     return;
@@ -400,7 +411,7 @@ fn kill_leftovers(mark: &str) {
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let _ = mark;
+    let _ = (mark, group);
 }
 
 /// What one child of this process is, for the cleanup of one run.
@@ -414,14 +425,20 @@ enum ChildKind {
     /// A child that has released its address space (so its environment reads
     /// empty) but is not a zombie yet: its children are not handed on yet.
     Exiting,
+    /// A zombie in the run's process group other than its leader: it was
+    /// handed to this process when its parent died, then killed with the
+    /// group, and only this process can reap it.
+    Killed,
 }
 
-/// Classify the process whose `/proc/<pid>/stat` is `stat`; `environ` reads
-/// its environment and is called only when needed.
+/// Classify the process whose `/proc/<pid>/stat` is `stat`, for the run whose
+/// process group is `group`; `environ` reads its environment and is called
+/// only when needed.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn child_kind(
     stat: &str,
     parent: i32,
+    group: i32,
     environ: impl FnOnce() -> Option<Vec<u8>>,
     needle: &[u8],
 ) -> ChildKind {
@@ -436,9 +453,16 @@ fn child_kind(
     if fields.get(1).and_then(|p| p.parse::<i32>().ok()) != Some(parent) {
         return ChildKind::Other;
     }
-    // A zombie has already handed its children on.
+    // A zombie has already handed its children on. The group leader is the
+    // run's own `Child`, which is waited for elsewhere.
     if matches!(fields.first(), Some(&("Z" | "X" | "x"))) {
-        return ChildKind::Other;
+        let pid = stat.split_whitespace().next().and_then(|p| p.parse().ok());
+        let pgrp = fields.get(2).and_then(|p| p.parse().ok());
+        return if group > 0 && pgrp == Some(group) && pid != Some(group) {
+            ChildKind::Killed
+        } else {
+            ChildKind::Other
+        };
     }
     // vsize, field 23 of stat, is 0 once the address space is gone.
     if fields.get(20) == Some(&"0") {
@@ -451,27 +475,29 @@ fn child_kind(
     }
 }
 
-/// The children of `parent` whose environment contains `needle`, and how many
-/// children are exiting, from /proc.
+/// The children of `parent` whose environment contains `needle`, how many
+/// children are exiting, and the zombies of `group` to reap, from /proc.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn scan_children(parent: i32, needle: &[u8]) -> (Vec<i32>, usize) {
+fn scan_children(parent: i32, group: i32, needle: &[u8]) -> (Vec<i32>, usize, Vec<i32>) {
     let mut marked = Vec::new();
     let mut exiting = 0;
+    let mut killed = Vec::new();
     let Ok(dir) = std::fs::read_dir("/proc") else {
-        return (marked, exiting);
+        return (marked, exiting, killed);
     };
     for pid in dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok()) {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
             continue;
         };
         let environ = || std::fs::read(format!("/proc/{pid}/environ")).ok();
-        match child_kind(&stat, parent, environ, needle) {
+        match child_kind(&stat, parent, group, environ, needle) {
             ChildKind::Marked => marked.push(pid),
             ChildKind::Exiting => exiting += 1,
+            ChildKind::Killed => killed.push(pid),
             ChildKind::Other => {}
         }
     }
-    (marked, exiting)
+    (marked, exiting, killed)
 }
 
 /// Run one copy to the end.
@@ -701,6 +727,43 @@ mod tests {
         }
     }
 
+    /// True while `pid` is a zombie whose parent is this process.
+    fn our_zombie(pid: &str) -> bool {
+        let me = std::process::id().to_string();
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            let fields: Vec<&str> = stat
+                .rsplit(')')
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect();
+            fields.first() == Some(&"Z") && fields.get(1) == Some(&me.as_str())
+        })
+    }
+
+    #[test]
+    fn a_process_killed_with_the_run_s_group_is_reaped() {
+        // The shell exits and leaves a background job in the run's group. The
+        // job is reparented to Flake Court, the subreaper, and killed with the
+        // group; it must then be reaped, not left as a zombie child for the
+        // rest of the trial, where every one counts against the user's
+        // process limit.
+        let d = scratch("reap");
+        for (n, rest) in [(1, "exit 0"), (2, "sleep 30")] {
+            let pidfile = d.join(format!("job-{n}.pid"));
+            let _ = std::fs::remove_file(&pidfile);
+            let script = format!("sleep 30 & echo $! > {}; {rest}", pidfile.display());
+            let mut s = spec(&["sh", "-c", &script], &d);
+            s.timeout = Duration::from_secs(1);
+            run(&s);
+            let pid = std::fs::read_to_string(&pidfile).unwrap();
+            let pid = pid.trim();
+            assert!(!pid.is_empty());
+            assert!(gone(pid), "background job {pid} outlived the run");
+            assert!(!our_zombie(pid), "background job {pid} was left a zombie");
+        }
+    }
+
     #[test]
     fn an_output_reader_held_open_by_an_escaped_process_is_stopped() {
         // Here the test itself plays the escaped descendant that keeps the
@@ -735,6 +798,35 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
+    fn only_zombies_of_the_run_s_group_other_than_its_leader_are_reaped() {
+        // Field 5 of stat, the process group, follows the parent.
+        let in_group = |pid: i32, pgrp: i32| {
+            stat_line("Z", 7, 0).replacen(
+                "4242 (odd) name) Z 7 0 ",
+                &format!("{pid} (odd) name) Z 7 {pgrp} "),
+                1,
+            )
+        };
+        let none = || None;
+        let needle = b"FLAKE_COURT_RUN=1-2";
+        assert_eq!(
+            child_kind(&in_group(4242, 900), 7, 900, none, needle),
+            ChildKind::Killed
+        );
+        // The leader is the run's own Child, waited for by its handle.
+        assert_eq!(
+            child_kind(&in_group(900, 900), 7, 900, none, needle),
+            ChildKind::Other
+        );
+        // A zombie of another run's group is that run's to reap.
+        assert_eq!(
+            child_kind(&in_group(4242, 901), 7, 900, none, needle),
+            ChildKind::Other
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
     fn a_child_that_is_exiting_keeps_the_cleanup_scan_going() {
         // An exiting child reads with an empty environment and is not a zombie
         // yet; a marked setsid child of it is still its own child, so an empty
@@ -743,33 +835,33 @@ mod tests {
         let marked = || Some(b"A=1\0FLAKE_COURT_RUN=1-2\0".to_vec());
         let empty = || Some(Vec::new());
         assert_eq!(
-            child_kind(&stat_line("R", 7, 0), 7, empty, needle),
+            child_kind(&stat_line("R", 7, 0), 7, 0, empty, needle),
             ChildKind::Exiting
         );
         assert_eq!(
-            child_kind(&stat_line("D", 7, 0), 7, empty, needle),
+            child_kind(&stat_line("D", 7, 0), 7, 0, empty, needle),
             ChildKind::Exiting
         );
         // A zombie has handed its children on already.
         assert_eq!(
-            child_kind(&stat_line("Z", 7, 0), 7, empty, needle),
+            child_kind(&stat_line("Z", 7, 0), 7, 0, empty, needle),
             ChildKind::Other
         );
         assert_eq!(
-            child_kind(&stat_line("S", 7, 4096), 7, marked, needle),
+            child_kind(&stat_line("S", 7, 4096), 7, 0, marked, needle),
             ChildKind::Marked
         );
         assert_eq!(
-            child_kind(&stat_line("S", 7, 4096), 7, empty, needle),
+            child_kind(&stat_line("S", 7, 4096), 7, 0, empty, needle),
             ChildKind::Other
         );
         // Not a child of this process: never looked at further.
         assert_eq!(
-            child_kind(&stat_line("R", 8, 0), 7, marked, needle),
+            child_kind(&stat_line("R", 8, 0), 7, 0, marked, needle),
             ChildKind::Other
         );
         assert_eq!(
-            child_kind(&stat_line("S", 8, 4096), 7, marked, needle),
+            child_kind(&stat_line("S", 8, 4096), 7, 0, marked, needle),
             ChildKind::Other
         );
     }
@@ -783,11 +875,11 @@ mod tests {
         let stat = std::fs::read_to_string(format!("/proc/{me}/stat")).unwrap();
         let mine = || std::fs::read(format!("/proc/{me}/environ")).ok();
         assert_eq!(
-            child_kind(&stat, ppid, mine, b"\0nothing"),
+            child_kind(&stat, ppid, 0, mine, b"\0nothing"),
             ChildKind::Other
         );
         assert_eq!(
-            child_kind(&stat, ppid, || Some(b"M=1\0".to_vec()), b"M=1"),
+            child_kind(&stat, ppid, 0, || Some(b"M=1\0".to_vec()), b"M=1"),
             ChildKind::Marked
         );
     }
