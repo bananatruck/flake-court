@@ -766,5 +766,5 @@ fn a_factor_left_out_is_not_probed() {
         "{}",
         t.text
     );
-    assert!(!scratch("skip-probe").join("cache/locales").exists());
+    assert!(!t.dir.join("cache/locales").exists());
 }

@@ -22,15 +22,44 @@ pub fn example(name: &str) -> String {
     p.display().to_string()
 }
 
-pub fn scratch(name: &str) -> PathBuf {
+/// A scratch directory for one test. It is removed when dropped, unless the
+/// test is failing, so that what it holds can be looked at; a passing suite
+/// leaves nothing in the temporary directory (the compiled locales alone are
+/// megabytes per trial).
+pub struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+pub fn scratch(name: &str) -> Scratch {
     let d = std::env::temp_dir().join(format!("fc-it-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
-    d
+    Scratch(d)
 }
 
 pub struct Trial {
     pub text: String,
     pub json: String,
+    /// Where the trial kept its cache and report; removed with the trial.
+    pub dir: Scratch,
 }
 
 impl Trial {
@@ -91,5 +120,5 @@ pub fn trial(name: &str, opts: &[&str], cmd: &[&str]) -> Trial {
         String::from_utf8_lossy(&out.stderr)
     );
     let json = std::fs::read_to_string(&json_path).expect("json report");
-    Trial { text, json }
+    Trial { text, json, dir }
 }

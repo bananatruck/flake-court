@@ -771,6 +771,7 @@ mod tests {
             quoted,
             "  | \\x1b[31mred\\x1b[0m\ttab \\x07bell \\x9b2J caf\u{e9}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
