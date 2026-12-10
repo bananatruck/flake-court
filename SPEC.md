@@ -89,4 +89,4 @@ Each sample is flaky for one known reason.
 ## Demo script
 
 `submission/demo.sh` builds the tool and the Rust samples, then puts three samples on trial with the full factor set and shows one JSON evidence record.
-The video is a terminal capture of that script, rendered with captions; nothing in it is typed by hand.
+The first video was a terminal capture of that script, rendered with captions; the current one shows the script's seed trial with a narrated scenario, and in both nothing in the output is typed by hand.

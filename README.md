@@ -40,7 +40,8 @@ locale - GUILTY: non-C locales instead of LC_ALL=C
 VERDICT: guilty: locale.
 ```
 
-`bash submission/demo.sh` runs the whole demo from the video: the probe, three trials and one JSON evidence record.
+`bash submission/demo.sh` runs the whole demo: the probe, three trials and one JSON evidence record.
+The video shows the first of those trials, the seed sample.
 
 ## What it varies
 
