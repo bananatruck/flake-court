@@ -746,3 +746,25 @@ fn an_argument_that_is_not_text_is_a_usage_error_not_a_crash() {
     assert!(err.contains("argument 8 is not valid UTF-8"), "{err}");
     assert!(!err.contains("panicked"), "{err}");
 }
+
+#[test]
+fn a_factor_left_out_is_not_probed() {
+    // Probing the locale factor can compile locales with localedef, which
+    // takes seconds and writes megabytes into the cache; a trial that leaves
+    // the factor out must not pay for it.
+    let t = trial(
+        "skip-probe",
+        &["--runs", "2", "--factors", "tz", "--no-combined"],
+        &["true"],
+    );
+    for f in ["locale", "clock", "network"] {
+        assert_eq!(t.verdict(f), "NOT TRIED", "{}", t.text);
+    }
+    assert!(
+        t.text
+            .contains("locale               -         -        -  NOT TRIED: left out with --factors or --skip"),
+        "{}",
+        t.text
+    );
+    assert!(!scratch("skip-probe").join("cache/locales").exists());
+}

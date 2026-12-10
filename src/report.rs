@@ -6,6 +6,9 @@ use crate::trial::{self, ArmResult, Config, Reproduce, TrialResult};
 use crate::verdict::{self, Counts, Repetition, Verdict};
 use std::fmt::Write as _;
 
+/// Why a factor that `--factors` or `--skip` leaves out is not tried.
+pub const LEFT_OUT: &str = "left out with --factors or --skip";
+
 /// One row of the verdict table.
 #[derive(Clone, Debug)]
 pub struct Row {
@@ -82,7 +85,7 @@ pub fn judge_trial(
             (None, Ok(())) if !cfg.factors.contains(&f) => Row {
                 name: f.name().into(),
                 change: f.change().into(),
-                verdict: Verdict::NotTried("left out with --factors or --skip".into()),
+                verdict: Verdict::NotTried(LEFT_OUT.into()),
                 counts: None,
                 arm: None,
                 reproduce: None,

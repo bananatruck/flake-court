@@ -185,6 +185,7 @@ Each item names the commit and the test that holds it in place.
 - A relative `--cache-dir` or `--faketime-lib` reached the run as a relative `LOCPATH` or `LD_PRELOAD`, so a test that changed directory ran in the C locale or on the real clock and the factor was acquitted; every path a run is given is now absolute (`a_relative_cache_dir_still_reaches_a_test_that_changes_directory`).
 - Each run's own `TMPDIR`, and each parallel copy's, stayed on disk until the trial ended, so a test that leaves files there kept them for every run of every arm; they are now removed when the run ends, unless `--keep` (`a_run_s_temporary_directories_are_removed_when_it_ends`).
 - An argument that was not valid UTF-8 made Flake Court panic with exit status 101; it is now a usage error, exit status 2, naming the argument (`an_argument_that_is_not_text_is_a_usage_error_not_a_crash`).
+- A trial probed every factor, even one left out with `--factors` or `--skip`, so `--factors tz` still compiled locales with `localedef` into the cache and tried a network namespace (with an empty cache, a two-run trial of `true` took 2 seconds instead of 0.05 on the build machine); only the factors kept are probed now (`a_factor_left_out_is_not_probed`).
 - The deadline sample's test once failed on a GitHub runner that missed the deadline in only 5 of 12 loaded runs; with 30 runs the exact chance of such a failure was still several percent on a shared two-core machine, so the test now uses 60 (commit `80236dc`, `deadline_sample_convicts_cpu_pressure`).
 
 ## Third-party parts

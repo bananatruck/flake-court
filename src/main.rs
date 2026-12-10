@@ -244,22 +244,38 @@ fn absolute(p: PathBuf) -> PathBuf {
     std::path::absolute(&p).unwrap_or(p)
 }
 
-fn capabilities(cli: &Cli, work: &Path) -> Capabilities {
+/// What the machine allows of each factor `wanted` names. A factor left out
+/// is not probed at all: the locale probe can compile locales with localedef,
+/// which takes seconds and writes megabytes into the cache.
+fn capabilities(cli: &Cli, work: &Path, wanted: impl Fn(Factor) -> bool) -> Capabilities {
+    let probe = |f: Factor| -> Result<(), String> {
+        if wanted(f) {
+            Ok(())
+        } else {
+            Err(report::LEFT_OUT.into())
+        }
+    };
     let cache = absolute(cli.cache_dir.clone().unwrap_or_else(default_cache_dir));
     Capabilities {
-        seed: factors::seed_capability(&cli.argv, cli.seed_env.as_deref()),
-        order: factors::order_capability(&cli.argv),
-        locale: factors::find_locales(&cache),
-        clock: factors::find_faketime(cli.faketime_lib.as_deref()).map(absolute),
-        network: probe_network(work),
+        seed: probe(Factor::Seed)
+            .and_then(|()| factors::seed_capability(&cli.argv, cli.seed_env.as_deref())),
+        order: probe(Factor::Order).and_then(|()| factors::order_capability(&cli.argv)),
+        locale: probe(Factor::Locale).and_then(|()| factors::find_locales(&cache)),
+        clock: probe(Factor::Clock)
+            .and_then(|()| factors::find_faketime(cli.faketime_lib.as_deref()).map(absolute)),
+        network: probe(Factor::Network).and_then(|()| probe_network(work)),
     }
+}
+
+/// Whether the command line leaves factor `f` in the trial.
+fn wanted(cli: &Cli, f: Factor) -> bool {
+    cli.only.as_ref().is_none_or(|o| o.contains(&f)) && !cli.skip.contains(&f)
 }
 
 fn chosen_factors(cli: &Cli, caps: &Capabilities) -> Vec<Factor> {
     factors::ALL
         .into_iter()
-        .filter(|f| cli.only.as_ref().is_none_or(|o| o.contains(f)))
-        .filter(|f| !cli.skip.contains(f))
+        .filter(|&f| wanted(cli, f))
         .filter(|f| caps.availability(*f).is_ok())
         .collect()
 }
@@ -348,7 +364,7 @@ fn main() -> ExitCode {
     runner::catch_interrupts();
     let code = match cli.command.as_str() {
         "probe" => {
-            let caps = capabilities(&cli, &work);
+            let caps = capabilities(&cli, &work, |_| true);
             if runner::interrupted() {
                 interrupted_exit(false)
             } else {
@@ -411,7 +427,7 @@ fn run_trial(cli: &Cli, work: &Path) -> ExitCode {
         }
         None => None,
     };
-    let caps = capabilities(cli, work);
+    let caps = capabilities(cli, work, |f| wanted(cli, f));
     if runner::interrupted() {
         discard_json(&mut json_file);
         return interrupted_exit(false);
