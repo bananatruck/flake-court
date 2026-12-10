@@ -768,3 +768,36 @@ fn a_factor_left_out_is_not_probed() {
     );
     assert!(!t.dir.join("cache/locales").exists());
 }
+
+#[test]
+fn a_locale_left_half_compiled_is_compiled_again() {
+    // localedef interrupted (Ctrl-C, a full disk, a second trial compiling at
+    // the same time) leaves some of a locale's files. Such a locale cannot be
+    // loaded, so every run with it fell back to the C locale and the locale
+    // factor was acquitted, in this trial and every later one with the cache.
+    let dir = scratch("half-locale");
+    for name in ["de_DE.UTF-8", "tr_TR.UTF-8"] {
+        let d = dir.join("cache/locales").join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("LC_CTYPE"), b"").unwrap();
+        std::fs::write(d.join("LC_NUMERIC"), b"").unwrap();
+    }
+    let out = Command::new(exe())
+        .args(["trial", "--quiet", "--trial-seed", "42", "--runs", "10"])
+        .args(["--factors", "locale", "--cache-dir"])
+        .arg(dir.join("cache"))
+        .args(["--", "bash", "samples/shell/locale_decimal.sh"])
+        .current_dir(root())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    if text
+        .lines()
+        .any(|l| l.starts_with("locale ") && l.contains("NOT TRIED"))
+    {
+        eprintln!("no locale can be compiled here; nothing to check");
+        return;
+    }
+    assert!(text.contains("VERDICT: guilty: locale."), "{text}");
+}

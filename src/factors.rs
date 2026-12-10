@@ -200,26 +200,59 @@ fn same_locale(a: &str, b: &str) -> bool {
     normal(a) == normal(b)
 }
 
+/// The files of a compiled locale; glibc loads a locale for `LC_ALL` only
+/// when it finds every one of them.
+const LOCALE_FILES: [&str; 12] = [
+    "LC_ADDRESS",
+    "LC_COLLATE",
+    "LC_CTYPE",
+    "LC_IDENTIFICATION",
+    "LC_MEASUREMENT",
+    "LC_MESSAGES/SYS_LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NAME",
+    "LC_NUMERIC",
+    "LC_PAPER",
+    "LC_TELEPHONE",
+    "LC_TIME",
+];
+
+/// Whether `dir` holds a whole compiled locale.
+fn locale_complete(dir: &Path) -> bool {
+    LOCALE_FILES
+        .iter()
+        .all(|f| std::fs::metadata(dir.join(f)).is_ok_and(|m| m.is_file() && m.len() > 0))
+}
+
 /// Compile one locale with `localedef` into `dir` (no privileges needed) unless
-/// it is already there. True when the compiled files exist afterwards.
+/// it is already there. True when the whole locale is there afterwards. It is
+/// compiled beside its place and moved in only when complete, so an
+/// interrupted compile, or another trial compiling at the same time, never
+/// leaves a locale that glibc cannot load where the next trial would use it.
 fn compile_locale(dir: &Path, name: &str) -> bool {
     let (lang, charset) = name.split_once('.').unwrap_or((name, "UTF-8"));
     let target = dir.join(name);
-    let ready = |t: &Path| t.join("LC_CTYPE").is_file() && t.join("LC_NUMERIC").exists();
-    if ready(&target) {
+    if locale_complete(&target) {
         return true;
     }
     if !Path::new("/usr/share/i18n/locales").join(lang).is_file() {
         return false;
     }
     let _ = std::fs::create_dir_all(dir);
+    let partial = dir.join(format!(".{name}.partial-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&partial);
     // localedef exits non-zero for some harmless warnings, so success is judged
     // by the files it wrote.
     let _ = Command::new("localedef")
         .args(["-i", lang, "-f", charset])
-        .arg(&target)
+        .arg(&partial)
         .output();
-    ready(&target)
+    if locale_complete(&partial) && !locale_complete(&target) {
+        let _ = std::fs::remove_dir_all(&target);
+        let _ = std::fs::rename(&partial, &target);
+    }
+    let _ = std::fs::remove_dir_all(&partial);
+    locale_complete(&target)
 }
 
 /// Locales for the locale factor. de_DE.UTF-8 and tr_TR.UTF-8 are wanted in
