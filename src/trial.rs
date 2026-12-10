@@ -23,6 +23,9 @@ pub struct Config {
     pub hogs_per_core: u32,
     pub work_dir: PathBuf,
     pub progress: bool,
+    /// Keep each run's temporary directories (`--keep`); otherwise they are
+    /// removed as soon as the run ends.
+    pub keep: bool,
 }
 
 /// An arm is a set of factors switched on; the baseline has none.
@@ -232,7 +235,7 @@ pub enum Reproduce {
 }
 
 /// The way to repeat one run with settings `s` by hand, for a convicted factor.
-/// The per-run temporary directory is left out: it is deleted after the trial.
+/// The per-run temporary directory is left out: it is deleted when the run ends.
 pub fn reproduce(cfg: &Config, caps: &Capabilities, f: Factor, s: &Settings) -> Reproduce {
     let note = |what: String| {
         Reproduce::Note(format!(
@@ -359,6 +362,32 @@ fn fresh_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)
 }
 
+/// A run's own temporary directories, removed when the run ends however it
+/// ends, unless `--keep`: what a test leaves there is not evidence, and kept
+/// for the whole trial it would add up over every run of every arm.
+struct RunTmp {
+    dirs: Vec<PathBuf>,
+    keep: bool,
+}
+
+impl RunTmp {
+    fn add(&mut self, dir: PathBuf) -> PathBuf {
+        let _ = std::fs::create_dir_all(&dir);
+        self.dirs.push(dir.clone());
+        dir
+    }
+}
+
+impl Drop for RunTmp {
+    fn drop(&mut self) {
+        if !self.keep {
+            for d in &self.dirs {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+}
+
 /// Run one observed copy (plus siblings for the parallel factor). Err when the
 /// observed copy or a sibling could not be started: such a run is not evidence.
 fn run_one(
@@ -370,22 +399,24 @@ fn run_one(
 ) -> Result<(Exit, u128, PathBuf), String> {
     let run_dir = arm_dir.join(format!("run-{index}"));
     let _ = fresh_dir(&run_dir);
+    // Declared before the copies, so it is dropped after they have stopped.
+    let mut own_tmp = RunTmp {
+        dirs: Vec::new(),
+        keep: cfg.keep,
+    };
     let tmpdir = if s.shared_tmp {
         let shared = arm_dir.join("shared-tmp");
         let _ = std::fs::create_dir_all(&shared);
         shared
     } else {
-        let t = run_dir.join("tmp");
-        let _ = std::fs::create_dir_all(&t);
-        t
+        own_tmp.add(run_dir.join("tmp"))
     };
     let _load = s
         .cpu_load
         .then(|| CpuLoad::start(cores() * cfg.hogs_per_core as usize));
     let mut siblings = Vec::new();
     for c in 1..s.copies {
-        let sib_tmp = run_dir.join(format!("tmp-copy-{c}"));
-        let _ = std::fs::create_dir_all(&sib_tmp);
+        let sib_tmp = own_tmp.add(run_dir.join(format!("tmp-copy-{c}")));
         let spec = spec_for(
             cfg,
             caps,
@@ -514,6 +545,7 @@ mod tests {
             hogs_per_core: 1,
             work_dir: std::env::temp_dir(),
             progress: false,
+            keep: false,
         }
     }
 
@@ -742,6 +774,48 @@ mod tests {
             "took {:?}",
             started.elapsed()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_s_temporary_directories_are_removed_when_it_ends() {
+        // A test that leaves files in TMPDIR would otherwise keep them on disk
+        // until the trial ends: every run of every arm, and every parallel
+        // copy. The log stays for the report.
+        let dir = std::env::temp_dir().join(format!("fc-trial-tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut c = cfg();
+        c.argv = vec![
+            "sh".into(),
+            "-c".into(),
+            "echo left > \"$TMPDIR/left\"".into(),
+        ];
+        c.copies = 2;
+        let arm = Arm {
+            name: "parallel".into(),
+            factors: vec![Factor::Parallel],
+        };
+        let s = settings_for(&c, &caps(), &arm, 1, 0);
+        run_one(&c, &caps(), &s, &dir, 0).unwrap();
+        assert!(!dir.join("run-0/tmp").exists());
+        assert!(!dir.join("run-0/tmp-copy-1").exists());
+        assert!(dir.join("run-0/output.log").is_file());
+        // With --keep they stay, as the help says.
+        c.keep = true;
+        run_one(&c, &caps(), &s, &dir, 1).unwrap();
+        assert!(dir.join("run-1/tmp/left").is_file());
+        assert!(dir.join("run-1/tmp-copy-1/left").is_file());
+        // The shared TMPDIR of the tmp factor is the point of that arm: it
+        // stays for the next run.
+        c.keep = false;
+        let arm = Arm {
+            name: "tmp".into(),
+            factors: vec![Factor::Tmp],
+        };
+        let s = settings_for(&c, &caps(), &arm, 1, 2);
+        run_one(&c, &caps(), &s, &dir, 2).unwrap();
+        assert!(dir.join("shared-tmp/left").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

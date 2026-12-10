@@ -413,6 +413,7 @@ fn run_trial(cli: &Cli, work: &Path) -> ExitCode {
         hogs_per_core: 4,
         work_dir: work.to_path_buf(),
         progress,
+        keep: cli.keep,
     };
     let arms = trial::plan_arms(&chosen, cli.combined);
     let result = match trial::run_trial(&cfg, &caps, &arms) {
@@ -610,6 +611,7 @@ mod tests {
             hogs_per_core: 1,
             work_dir: std::env::temp_dir(),
             progress: false,
+            keep: false,
         };
         let caps = Capabilities {
             seed: Ok(()),

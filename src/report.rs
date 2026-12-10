@@ -800,6 +800,7 @@ mod tests {
             hogs_per_core: 1,
             work_dir: std::env::temp_dir(),
             progress: false,
+            keep: false,
         };
         let result = TrialResult {
             arms: vec![],
@@ -832,6 +833,7 @@ mod tests {
             hogs_per_core: 1,
             work_dir: std::env::temp_dir(),
             progress: false,
+            keep: false,
         };
         let result = TrialResult {
             arms: vec![],
