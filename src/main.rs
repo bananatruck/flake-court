@@ -319,6 +319,16 @@ fn main() -> ExitCode {
         }
         _ => {}
     }
+    // `trial --help` asks about the options; after `--`, it is the test's own.
+    if args
+        .iter()
+        .skip(1)
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--help" || a == "-h")
+    {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let cli = match parse_cli(&args) {
         Ok(c) => c,
         Err(e) => {

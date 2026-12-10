@@ -309,6 +309,45 @@ fn usage_errors_exit_2() {
     assert_eq!(out.status.code(), Some(2));
 }
 
+#[test]
+fn help_after_a_command_prints_the_usage() {
+    // `trial --help` is how one asks about the options of trial; it used to be
+    // refused as an unknown option, with exit status 2.
+    for args in [
+        &["trial", "--help"][..],
+        &["probe", "-h"],
+        &["trial", "--runs", "5", "--help"],
+    ] {
+        let out = Command::new(exe()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("USAGE:"),
+            "{args:?}"
+        );
+        assert!(out.stderr.is_empty(), "{args:?}: {out:?}");
+    }
+    // After the separator, --help belongs to the test command.
+    let out = Command::new(exe())
+        .args([
+            "trial",
+            "--quiet",
+            "--runs",
+            "1",
+            "--factors",
+            "tz",
+            "--",
+            "true",
+            "--help",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("VERDICT"),
+        "{out:?}"
+    );
+}
+
 /// True while `pid` is a live process (a zombie counts as gone).
 fn alive(pid: &str) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
