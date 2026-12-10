@@ -691,3 +691,19 @@ fn a_relative_fake_clock_library_is_preloaded_by_its_absolute_path() {
     let want = format!("  clock     yes ({}): ", dir.join("fake.so").display());
     assert!(text.contains(&want), "{text}");
 }
+
+#[test]
+fn an_argument_that_is_not_text_is_a_usage_error_not_a_crash() {
+    // The report and the JSON record every argument as text, so a byte string
+    // that is not UTF-8 cannot be put on trial; it used to panic (exit 101).
+    use std::os::unix::ffi::OsStrExt;
+    let out = Command::new(exe())
+        .args(["trial", "--runs", "1", "--factors", "tz", "--", "echo"])
+        .arg(std::ffi::OsStr::from_bytes(b"caf\xe9"))
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("argument 8 is not valid UTF-8"), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
+}

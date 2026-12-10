@@ -292,7 +292,21 @@ fn print_probe(caps: &Capabilities) {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // The report and the JSON record every argument as text, so one that is
+    // not UTF-8 is refused here rather than left to panic in std::env::args.
+    let mut args: Vec<String> = Vec::new();
+    for (i, a) in std::env::args_os().skip(1).enumerate() {
+        match a.into_string() {
+            Ok(a) => args.push(a),
+            Err(a) => {
+                eprintln!(
+                    "flake-court: argument {} is not valid UTF-8 ({a:?}); the report records every argument as text",
+                    i + 1
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
     match args.first().map(String::as_str) {
         Some("__netprobe") => return netprobe(),
         Some("--help") | Some("-h") | Some("help") | None => {
